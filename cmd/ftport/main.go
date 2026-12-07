@@ -1,4 +1,4 @@
-// Command ponte is the scriptable side of Ponte: every command prints JSON
+// Command ftport is the scriptable side of FTPort: every command prints JSON
 // ({"ok":true,...} or {"ok":false,"error":"..."}) so tools and agents such as
 // Claude can drive it. Passwords live in the macOS Keychain and are never
 // printed.
@@ -18,44 +18,44 @@ import (
 	"strconv"
 	"strings"
 
-	"ponte/core"
+	"ftport/core"
 )
 
-const usage = `ponte — FTP/FTPS/SFTP client (JSON output)
+const usage = `ftport — FTP/FTPS/SFTP client (JSON output)
 
 Sites (a <site> is its id, "Folder/Name", or a unique name):
-  ponte sites list [--folder F]
-  ponte sites show <site> [--with-notes]
-  ponte sites add --name N --host H [--protocol ftp|ftps|ftps-implicit|sftp] [--port P]
+  ftport sites list [--folder F]
+  ftport sites show <site> [--with-notes]
+  ftport sites add --name N --host H [--protocol ftp|ftps|ftps-implicit|sftp] [--port P]
                   [--user U] [--folder F] [--remote-path /x] [--local-path ~/x]
                   [--auth password|key|agent|anonymous|ask] [--key-file ~/.ssh/id] [--password-stdin]
-  ponte sites set <site> key=value...   (name folder host port user protocol auth keyFile
+  ftport sites set <site> key=value...   (name folder host port user protocol auth keyFile
                                           remotePath localPath notes readOnly noDelete
                                           insecureTLS disableEPSV)
-  ponte sites set-password <site>       (reads the password from stdin)
-  ponte sites rm <site>
-  ponte folders list | add <F> | mv <F> <G> | rm <F>
-  ponte import filezilla [--file PATH] [--folder PREFIX] [--dry-run]
-  ponte import transmit  [--file PATH] [--folder PREFIX] [--dry-run]
+  ftport sites set-password <site>       (reads the password from stdin)
+  ftport sites rm <site>
+  ftport folders list | add <F> | mv <F> <G> | rm <F>
+  ftport import filezilla [--file PATH] [--folder PREFIX] [--dry-run]
+  ftport import transmit  [--file PATH] [--folder PREFIX] [--dry-run]
 
 Files (relative paths are resolved against the site's remote path or home):
-  ponte test  <site>
-  ponte ls    <site> [path] [--recursive] [--depth N]
-  ponte stat  <site> <path>
-  ponte cat   <site> <path>             (raw bytes to stdout)
-  ponte write <site> <path>             (raw bytes from stdin)
-  ponte get   <site> <remote> [local]   (files or folders)
-  ponte put   <site> <local> [remote]   (files or folders)
+  ftport test  <site>
+  ftport ls    <site> [path] [--recursive] [--depth N]
+  ftport stat  <site> <path>
+  ftport cat   <site> <path>             (raw bytes to stdout)
+  ftport write <site> <path>             (raw bytes from stdin)
+  ftport get   <site> <remote> [local]   (files or folders)
+  ftport put   <site> <local> [remote]   (files or folders)
         get/put options: --if-changed (only missing or different files)
                          --skip-existing (never overwrite)
-  ponte sync  <site> <local-dir> <remote-dir> --up|--down [--delete] [--dry-run]
+  ftport sync  <site> <local-dir> <remote-dir> --up|--down [--delete] [--dry-run]
               [--exclude "pat1,pat2"]   (default excludes: .git node_modules .DS_Store …)
               --up makes the server like the local folder, --down the opposite.
               Always run with --dry-run first and show the plan to the user.
-  ponte mkdir <site> <path>
-  ponte mv    <site> <from> <to>
-  ponte rm    <site> <path> [--recursive]
-  ponte chmod <site> <mode> <path>      (SFTP only, e.g. 644)
+  ftport mkdir <site> <path>
+  ftport mv    <site> <from> <to>
+  ftport rm    <site> <path> [--recursive]
+  ftport chmod <site> <mode> <path>      (SFTP only, e.g. 644)
 `
 
 type args struct {
@@ -116,7 +116,7 @@ func fail(err error) {
 
 func need(a args, n int, what string) {
 	if len(a.pos) < n {
-		fail(fmt.Errorf("usage: ponte %s", what))
+		fail(fmt.Errorf("usage: ftport %s", what))
 	}
 }
 
@@ -148,7 +148,7 @@ func findSite(ref string) *core.Site {
 
 func connect(ref string) (*core.Site, core.Client) {
 	s := findSite(ref)
-	c, err := core.Connect(s, os.Getenv("PONTE_PASSWORD"))
+	c, err := core.Connect(s, os.Getenv("FTPORT_PASSWORD"))
 	var ce *core.CertError
 	if errors.As(err, &ce) {
 		fail(fmt.Errorf("connecting to %s: %s (%s; fingerprint %s)", s.FullPath(), core.CertHint, ce.Info.Reason, ce.Info.Fingerprint))
@@ -503,7 +503,7 @@ func main() {
 		}
 		out(map[string]interface{}{"path": p, "mode": a.pos[1]})
 	default:
-		fail(fmt.Errorf("unknown command %q (run `ponte help`)", cmd))
+		fail(fmt.Errorf("unknown command %q (run `ftport help`)", cmd))
 	}
 }
 

@@ -32,7 +32,7 @@ func (e *CertError) Error() string {
 	return "CERT_UNTRUSTED:" + string(b)
 }
 
-const CertHint = "the server certificate is not trusted: open the site in the Ponte app to review and accept it"
+const CertHint = "the server certificate is not trusted: open the site in the FTPort app to review and accept it"
 
 func Fingerprint(der []byte) string {
 	h := sha256.Sum256(der)

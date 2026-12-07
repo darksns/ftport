@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/zalando/go-keyring"
@@ -68,11 +69,23 @@ type Store struct {
 	Sites   []Site   `json:"sites"`
 }
 
+var migrateOnce sync.Once
+
 func DataDir() string {
-	if d := os.Getenv("PONTE_HOME"); d != "" {
+	if d := os.Getenv("FTPORT_HOME"); d != "" {
 		return d
 	}
-	return filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Ponte")
+	dir := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "FTPort")
+	// The app used to be called Ponte: move its data over the first time.
+	migrateOnce.Do(func() {
+		old := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Ponte")
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			if _, err := os.Stat(old); err == nil {
+				os.Rename(old, dir)
+			}
+		}
+	})
+	return dir
 }
 
 func storeFile() string { return filepath.Join(DataDir(), "sites.json") }
@@ -271,12 +284,31 @@ func (st *Store) DeleteFolder(f string) error {
 
 // ---- Keychain ----
 
-const keychainService = "Ponte"
+const (
+	keychainService    = "FTPort"
+	oldKeychainService = "Ponte" // the app's former name
+)
 
-func GetPassword(id string) (string, error) { return keyring.Get(keychainService, id) }
-func SetPassword(id, pw string) error       { return keyring.Set(keychainService, id, pw) }
-func DeletePassword(id string)              { keyring.Delete(keychainService, id) }
+func GetPassword(id string) (string, error) {
+	pw, err := keyring.Get(keychainService, id)
+	if err == nil {
+		return pw, nil
+	}
+	// Saved before the rename: move it under the new name.
+	if old, oerr := keyring.Get(oldKeychainService, id); oerr == nil {
+		if keyring.Set(keychainService, id, old) == nil {
+			keyring.Delete(oldKeychainService, id)
+		}
+		return old, nil
+	}
+	return "", err
+}
+func SetPassword(id, pw string) error { return keyring.Set(keychainService, id, pw) }
+func DeletePassword(id string) {
+	keyring.Delete(keychainService, id)
+	keyring.Delete(oldKeychainService, id)
+}
 func HasPassword(id string) bool {
-	_, err := keyring.Get(keychainService, id)
+	_, err := GetPassword(id)
 	return err == nil
 }

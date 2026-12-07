@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// Needs the test SFTP server: PONTE_TEST_SITE=<site ref> PONTE_TEST_FILE=<remote path>
+// Needs the test SFTP server: FTPORT_TEST_SITE=<site ref> FTPORT_TEST_FILE=<remote path>
 func TestEditUploadsOnSave(t *testing.T) {
-	site, file := os.Getenv("PONTE_TEST_SITE"), os.Getenv("PONTE_TEST_FILE")
+	site, file := os.Getenv("FTPORT_TEST_SITE"), os.Getenv("FTPORT_TEST_FILE")
 	if site == "" {
 		t.Skip("no test server")
 	}

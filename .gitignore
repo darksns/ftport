@@ -1,4 +1,4 @@
 build/bin/
-build/ponte-cli
+build/ftport-cli
 frontend/node_modules/
 frontend/dist/

@@ -44,7 +44,7 @@ var (
 	ErrReadOnly    = errors.New("site is read-only")
 	ErrNoDelete    = errors.New("deleting is disabled for this site")
 	ErrNotFound    = errors.New("not found")
-	ErrNeedsSecret = errors.New("password required: run `ponte sites set-password <site>`")
+	ErrNeedsSecret = errors.New("password required: run `ftport sites set-password <site>`")
 )
 
 // Connect opens a client for a site. The password comes from the Keychain

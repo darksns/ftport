@@ -15,7 +15,7 @@ var assets embed.FS
 func main() {
 	app := NewApp()
 	err := wails.Run(&options.App{
-		Title:     "Ponte",
+		Title:     "FTPort",
 		Width:     1200,
 		Height:    780,
 		MinWidth:  820,
@@ -35,7 +35,7 @@ func main() {
 			WebviewIsTransparent: true,
 			WindowIsTranslucent:  true,
 			About: &mac.AboutInfo{
-				Title:   "Ponte",
+				Title:   "FTPort",
 				Message: "Client FTP · FTPS · SFTP",
 			},
 		},

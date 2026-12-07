@@ -362,7 +362,7 @@ const refresh = () => navigate(S.cwd);
 
 function renderTabs() {
   const bar = $('#tabbar');
-  if (!S.tabs.length) { bar.innerHTML = '<div class="app-title">Ponte</div>'; return; }
+  if (!S.tabs.length) { bar.innerHTML = '<div class="app-title">FTPort</div>'; return; }
   bar.innerHTML = S.tabs.map((t) => {
     const s = t.site;
     const live = S.connected.has(s.id) && !t.error;
@@ -620,7 +620,7 @@ function renderFiles(error) {
   error = error ?? S.cur.error;
   const el = $('#files');
   if (!S.site) {
-    el.innerHTML = `<div class="empty"><h2>Ponte</h2>Seleziona un sito per collegarti, oppure aggiungine uno.
+    el.innerHTML = `<div class="empty"><h2>FTPort</h2>Seleziona un sito per collegarti, oppure aggiungine uno.
       <div class="btns"><button class="btn primary" data-e="new">Nuovo sito</button><button class="btn" data-e="fz">Importa da FileZilla</button><button class="btn" data-e="tr">Importa da Transmit</button></div></div>`;
     return;
   }
@@ -941,7 +941,7 @@ function certDialog(site, c) {
       <label>Validità</label><div>${d(c.notBefore)} – ${d(c.notAfter)}</div>
       <label>SHA-256</label><div class="hint" style="font-family:var(--mono);word-break:break-all;-webkit-user-select:text;user-select:text">${esc(fp)}</div>
     </div>
-    <p style="margin-top:12px">Succede spesso sugli hosting condivisi (il certificato è del server, non del dominio). Se ti fidi, Ponte ricorderà questo certificato per il sito e ti avviserà se cambia.</p>`, [
+    <p style="margin-top:12px">Succede spesso sugli hosting condivisi (il certificato è del server, non del dominio). Se ti fidi, FTPort ricorderà questo certificato per il sito e ti avviserà se cambia.</p>`, [
     { label: 'Annulla' },
     { label: 'Accetta e connetti', cls: 'primary', fn: async () => { await Go.TrustCert(site.id, c.fingerprint); openSite(site.id, '', false, true); } },
   ]);

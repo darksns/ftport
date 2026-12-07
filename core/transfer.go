@@ -37,10 +37,10 @@ func (o Opts) policy() Policy {
 }
 
 // DefaultSyncExcludes are skipped by folder sync unless the user changes them.
-var DefaultSyncExcludes = []string{".DS_Store", ".git", ".svn", "node_modules", "Thumbs.db", "*.ponte-part", ".*.ponte.part"}
+var DefaultSyncExcludes = []string{".DS_Store", ".git", ".svn", "node_modules", "Thumbs.db", "*.ftport-part", ".*.ftport.part"}
 
 func excluded(name string, pats []string) bool {
-	if name == ".DS_Store" || strings.HasSuffix(name, ".ponte-part") || strings.HasSuffix(name, ".ponte.part") {
+	if name == ".DS_Store" || strings.HasSuffix(name, ".ftport-part") || strings.HasSuffix(name, ".ftport.part") {
 		return true
 	}
 	for _, p := range pats {
@@ -139,7 +139,7 @@ func StoreFile(c Client, remote string, r io.Reader, atomic bool, existing *Entr
 	if !atomic || (existing != nil && !isSFTP) {
 		return c.Store(remote, r)
 	}
-	tmp := path.Join(path.Dir(remote), "."+path.Base(remote)+"."+NewID()[:6]+".ponte.part")
+	tmp := path.Join(path.Dir(remote), "."+path.Base(remote)+"."+NewID()[:6]+".ftport.part")
 	if err := c.Store(tmp, r); err != nil {
 		c.Remove(tmp)
 		return err
@@ -265,7 +265,7 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 			if err = os.MkdirAll(filepath.Dir(it.Local), 0o755); err != nil {
 				break
 			}
-			tmp := it.Local + ".ponte-part"
+			tmp := it.Local + ".ftport-part"
 			var out *os.File
 			out, err = os.Create(tmp)
 			if err != nil {

@@ -54,7 +54,7 @@ func NewEditor() (*Editor, error) {
 }
 
 func editCacheDir() string {
-	return filepath.Join(os.Getenv("HOME"), "Library", "Caches", "Ponte", "edit")
+	return filepath.Join(os.Getenv("HOME"), "Library", "Caches", "FTPort", "edit")
 }
 
 func (e *Editor) connect(siteID string) (*Site, Client, error) {

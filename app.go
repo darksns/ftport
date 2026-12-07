@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"ponte/core"
+	"ftport/core"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
