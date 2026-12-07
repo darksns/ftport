@@ -225,10 +225,12 @@ $('#tree').addEventListener('dragend', () => { dragSite = null; document.querySe
 $('#tree').addEventListener('drop', async (e) => {
   e.preventDefault();
   const f = e.target.closest('.folder');
+  const over = e.target.closest('.site'); // dropped on a site: into its folder
   const id = dragSite; dragSite = null;
   document.querySelectorAll('.drop').forEach((x) => x.classList.remove('drop'));
   if (!id) return;
-  await Go.MoveSite(id, f ? f.dataset.folder : '');
+  const folder = f ? f.dataset.folder : over ? (S.store.sites.find((x) => x.id === over.dataset.site)?.folder || '') : '';
+  await Go.MoveSite(id, folder);
   loadStore();
 });
 
@@ -664,8 +666,13 @@ async function syncDialog(site) {
     const p = await Go.SyncPlan(r);
     planned = r;
     const verb = { upload: ['upload', 'carica'], download: ['download', 'scarica'], 'delete-remote': ['trash', 'elimina dal server'], 'delete-local': ['trash', 'elimina in locale'], 'mkdir-remote': ['folderPlus', 'crea cartella'], 'mkdir-local': ['folderPlus', 'crea cartella'] };
-    const rows = p.items.filter((i) => !i.action.startsWith('mkdir')).slice(0, 300).map((i) => `
-      <div class="pl ${i.action.startsWith('delete') ? 'del' : ''}">${icon(verb[i.action][0], 'sm')}<span class="pr">${esc(i.rel)}</span><span class="muted">${esc(i.reason || '')}${i.size ? ' · ' + fmtSize(i.size) : ''}</span></div>`).join('');
+    // every deletion is listed, first: the sync deletes only what was shown
+    const dels = p.items.filter((i) => i.action.startsWith('delete'));
+    const copies = p.items.filter((i) => i.action === 'upload' || i.action === 'download');
+    const row = (i) => `
+      <div class="pl ${i.action.startsWith('delete') ? 'del' : ''}">${icon(verb[i.action][0], 'sm')}<span class="pr">${esc(i.rel)}</span><span class="muted">${esc(i.reason || '')}${i.size ? ' · ' + fmtSize(i.size) : ''}</span></div>`;
+    const rows = dels.map(row).join('') + copies.slice(0, 300).map(row).join('')
+      + (copies.length > 300 ? `<div class="pl muted">… e altri ${copies.length - 300} file da ${r.direction === 'up' ? 'caricare' : 'scaricare'}</div>` : '');
     $('#y_res', o).innerHTML = p.transfers + p.deletes === 0
       ? '<div class="plan-sum ok">Già sincronizzato: nessuna differenza.</div>'
       : `<div class="plan-sum">${p.transfers} file da ${r.direction === 'up' ? 'caricare' : 'scaricare'} (${fmtSize(p.bytes)})${p.deletes ? ` · <b class="danger-t">${p.deletes} da eliminare</b>` : ''}</div><div class="plan">${rows}</div>`;
@@ -972,12 +979,18 @@ function dialog(title, bodyHtml, buttons, onMount) {
     <div class="foot">${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-i="${i}">${esc(b.label)}</button>`).join('')}</div></div>`;
   document.body.appendChild(o);
   const close = () => o.remove();
+  let busy = false; // a double click or a repeated Enter must not run an action twice
   const run = async (b) => {
+    if (busy) return;
     if (!b.fn) return close();
+    busy = true;
+    o.querySelectorAll('.foot .btn').forEach((x) => (x.disabled = true));
     try {
       const keep = await b.fn(o);
       if (keep !== true) close();
     } catch (err) { $('#dlgErr', o).textContent = errMsg(err); }
+    busy = false;
+    o.querySelectorAll('.foot .btn').forEach((x) => (x.disabled = false));
   };
   o.querySelector('.foot').onclick = (e) => { const i = e.target.closest('[data-i]')?.dataset.i; if (i != null) run(buttons[i]); };
   o.addEventListener('keydown', (e) => {
@@ -1005,7 +1018,7 @@ function passwordDialog(site, reason) {
   dialog(`Password per ${site.name}`, `
     <p>${reason ? esc(reason) : `Nessuna password salvata per ${esc(site.user || '')}@${esc(site.host)}.`}</p>
     <input class="plain" type="password" id="pw" placeholder="Password">
-    <label style="display:flex;gap:6px;margin-top:10px;align-items:center"><input type="checkbox" id="rem" checked> Salva nel Portachiavi</label>`, [
+    <label style="display:flex;gap:6px;margin-top:10px;align-items:center"><input type="checkbox" id="rem" ${site.auth === 'ask' ? '' : 'checked'}> Salva nel Portachiavi</label>`, [
     { label: 'Annulla' },
     { label: 'Connetti', cls: 'primary', fn: (o) => { openSite(site.id, $('#pw', o).value, $('#rem', o).checked, true); } },
   ]);

@@ -265,6 +265,12 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 		return EditSession{}, err
 	}
 	local, keep := editLocalPath(site, remote)
+	e.mu.Lock()
+	err = e.otherOwner(local, site.ID, remote)
+	e.mu.Unlock()
+	if err != nil {
+		return EditSession{}, err
+	}
 	dirMode, fileMode := os.FileMode(0o700), os.FileMode(0o600)
 	if keep {
 		dirMode, fileMode = 0o755, 0o644
@@ -306,6 +312,10 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	}
 
 	e.mu.Lock()
+	if err := e.otherOwner(local, site.ID, remote); err != nil { // opened meanwhile
+		e.mu.Unlock()
+		return EditSession{}, err
+	}
 	s, exists := e.sessions[local]
 	if !exists {
 		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Keep: keep, Opened: time.Now()}
@@ -345,6 +355,19 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	}
 	e.emit(snap)
 	return snap, nil
+}
+
+// otherOwner fails if local is already the copy of another file being
+// edited: two sites with the same local folder (production and staging of
+// one project) map the same remote path to the same local file, and a shared
+// session would upload the saves to the site that opened it first. Callers
+// hold e.mu.
+func (e *Editor) otherOwner(local, siteID, remote string) error {
+	s := e.sessions[local]
+	if s == nil || s.SiteID == siteID && path.Clean("/"+s.Remote) == path.Clean("/"+remote) {
+		return nil
+	}
+	return fmt.Errorf("la copia locale %s è già aperta in modifica per %s:%s; chiudi quella modifica prima di aprire questo file", local, s.SiteName, s.Remote)
 }
 
 func (e *Editor) Sessions() []EditSession {

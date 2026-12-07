@@ -501,6 +501,18 @@ func Download(ctx context.Context, c Client, remote, local string, opts Opts, pr
 	return Run(ctx, c, items, opts, prog)
 }
 
+// DownloadInto copies a remote file or folder inside the local folder dir,
+// creating it if needed. Download alone would take a missing dir as the name
+// of the copy: every file queued for that folder would be written to one
+// file called like the folder, each over the previous one.
+func DownloadInto(ctx context.Context, c Client, remote, dir string, opts Opts, prog Progress) error {
+	dir = ExpandHome(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return Download(ctx, c, remote, dir, opts, prog)
+}
+
 // Upload copies a local file or folder to remote.
 func Upload(ctx context.Context, c Client, local, remote string, opts Opts, prog Progress) error {
 	items, err := PlanUpload(c, local, remote, opts)

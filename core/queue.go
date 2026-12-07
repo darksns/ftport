@@ -267,8 +267,8 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 		switch j.Direction {
 		case "upload":
 			err = Upload(ctx, c, j.Local, j.Remote, opts, prog)
-		case "download":
-			err = Download(ctx, c, j.Remote, j.Local, opts, prog)
+		case "download": // Local is the destination folder
+			err = DownloadInto(ctx, c, j.Remote, j.Local, opts, prog)
 		case "sync-up", "sync-down":
 			var items []Item
 			items, err = PlanSync(c, j.Local, j.Remote, strings.TrimPrefix(j.Direction, "sync-"), j.Delete, j.Exclude)

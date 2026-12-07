@@ -471,6 +471,7 @@ func (a *App) Download(id string, remotes []string, localDir string, policy stri
 	if localDir == "" {
 		localDir = core.LoadSettings().DownloadDir
 	}
+	localDir = core.ExpandHome(localDir)
 	for _, r := range remotes {
 		a.queue.Add(s, "download", localDir, r, core.Policy(policy))
 	}
@@ -481,7 +482,7 @@ func (a *App) DownloadConflicts(remotes []string, localDir string) []string {
 	if localDir == "" {
 		localDir = core.LoadSettings().DownloadDir
 	}
-	return core.DownloadConflicts(remotes, localDir)
+	return core.DownloadConflicts(remotes, core.ExpandHome(localDir))
 }
 
 func (a *App) Upload(id string, locals []string, remoteDir string, policy string) error {
@@ -652,6 +653,7 @@ func (a *App) CloseEdit(id string) string {
 func (a *App) GetSettings() core.Settings { return core.LoadSettings() }
 
 func (a *App) SaveSettings(s core.Settings) error {
+	s.DownloadDir = core.ExpandHome(strings.TrimSpace(s.DownloadDir))
 	if err := core.SaveSettings(s); err != nil {
 		return err
 	}
