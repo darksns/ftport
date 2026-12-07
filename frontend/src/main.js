@@ -496,7 +496,7 @@ function renderFiles(error) {
     </tr>`).join('');
   el.innerHTML = `<table class="list"><colgroup><col><col style="width:90px"><col style="width:140px"><col style="width:100px"></colgroup>
     <thead><tr><th class="sortable" data-k="name">Nome${arrow('name')}</th><th class="sortable num" data-k="size">Dimensione${arrow('size')}</th><th class="sortable" data-k="modTime">Modificato${arrow('modTime')}</th><th>Permessi</th></tr></thead>
-    <tbody>${rows}</tbody></table>
+    <tbody>${S.cwd !== '/' ? `<tr class="row up" data-up="1" title="Cartella superiore"><td><div class="name"><span class="fi">↩︎</span><span>..</span></div></td><td class="num muted">—</td><td></td><td></td></tr>` : ''}${rows}</tbody></table>
     ${!S.entries.length && !S.loading ? '<div class="empty">Cartella vuota · trascina qui i file dal Finder per caricarli</div>' : ''}
     ${S.loading ? '<div class="loading">Caricamento…</div>' : ''}`;
 }
@@ -515,7 +515,11 @@ $('#files').addEventListener('click', (e) => {
     return renderFiles();
   }
   const tr = e.target.closest('tr.row');
-  if (!tr) { S.sel.clear(); paintSelection(); renderToolbar(); return; }
+  if (!tr || tr.dataset.up) {
+    S.sel.clear(); paintSelection(); renderToolbar();
+    if (tr && e.detail >= 2) action('up');
+    return;
+  }
   if (e.detail >= 2 && !e.metaKey && !e.shiftKey) {
     const en = S.entries.find((x) => x.path === tr.dataset.p);
     if (en) return action('open', en);
@@ -548,7 +552,8 @@ function paintSelection() {
 $('#files').addEventListener('contextmenu', (e) => {
   e.preventDefault();
   if (!S.site || !S.connected.has(S.site.id)) return;
-  const tr = e.target.closest('tr.row');
+  let tr = e.target.closest('tr.row');
+  if (tr?.dataset.up) { tr = null; S.sel.clear(); paintSelection(); renderToolbar(); }
   if (tr && !S.sel.has(tr.dataset.p)) { S.sel = new Set([tr.dataset.p]); S.anchor = tr.dataset.p; paintSelection(); renderToolbar(); }
   const sel = selected();
   const one = sel.length === 1 ? sel[0] : null;
@@ -604,7 +609,8 @@ OnFileDrop((x, y, paths) => {
   if (!S.site || !S.connected.has(S.site.id) || !paths?.length) return;
   let target = S.cwd;
   const row = document.elementFromPoint(x, y)?.closest('tr.row');
-  if (row) {
+  if (row?.dataset.up) target = parentOf(S.cwd);
+  else if (row) {
     const en = S.entries.find((e) => e.path === row.dataset.p);
     if (en?.isDir) target = en.path;
   }
