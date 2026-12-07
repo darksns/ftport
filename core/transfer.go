@@ -120,51 +120,90 @@ func (d *dirCache) lookup(p string) (Entry, bool) {
 
 func (d *dirCache) forget(p string) { delete(d.m, path.Dir(p)) }
 
-func protocolOf(c Client) Protocol {
-	if g, ok := c.(*guarded); ok {
-		return g.site.Protocol
-	}
-	if _, ok := c.(*sftpClient); ok {
-		return ProtoSFTP
-	}
-	return ProtoFTP
-}
-
 // StoreFile uploads r to remote. With atomic, the data goes to a temporary
 // name first and is renamed over the target only when complete, so a site
-// never serves a half-written file. Over FTP an existing file is overwritten
-// in place instead, because a renamed copy would lose its permissions.
+// never serves a half-written file. The renamed copy is a new file, so an
+// existing file's permissions are copied onto it first; when they cannot be
+// read or set (FTP servers without UNIX.mode/STAT or SITE CHMOD) or the
+// target is a link, the file is overwritten in place instead.
 func StoreFile(c Client, remote string, r io.Reader, atomic bool, existing *Entry) error {
-	isSFTP := protocolOf(c) == ProtoSFTP
-	if !atomic || (existing != nil && !isSFTP) {
+	if !atomic {
 		return c.Store(remote, r)
 	}
+	var mode uint32
+	if existing != nil {
+		m, ok := keepableMode(c, remote, existing)
+		if !ok {
+			return c.Store(remote, r)
+		}
+		mode = m
+	}
+	// the temporary file is ours: clean it up even on no-delete sites
+	cleanup := func(tmp string) { unwrap(c).Remove(tmp) }
 	tmp := path.Join(path.Dir(remote), "."+path.Base(remote)+"."+NewID()[:6]+".ftport.part")
 	if err := c.Store(tmp, r); err != nil {
-		c.Remove(tmp)
+		cleanup(tmp)
 		return err
 	}
-	if existing != nil && isSFTP && existing.Mode != "" {
-		if m, ok := parseMode(existing.Mode); ok {
-			c.Chmod(tmp, m)
+	if existing != nil {
+		if err := c.Chmod(tmp, mode); err != nil {
+			cleanup(tmp)
+			return fmt.Errorf("permessi del file caricato: %w", err)
 		}
 	}
 	if err := c.Replace(tmp, remote); err != nil {
-		c.Remove(tmp)
+		cleanup(tmp)
 		return err
 	}
 	return nil
 }
 
-func parseMode(s string) (uint32, bool) {
-	// "-rw-r--r--" → 0644
-	if len(s) != 10 {
+// modeKeeper is implemented by clients that do not list permissions but can
+// read and set them per file (FTP).
+type modeKeeper interface {
+	ModeOf(p string) (uint32, bool)
+	CanChmod(p string, mode uint32) bool
+}
+
+// keepableMode returns the permissions to give the replacement of existing,
+// and false if they cannot be carried over.
+func keepableMode(c Client, p string, existing *Entry) (uint32, bool) {
+	if existing.IsLink {
+		return 0, false // replacing would turn the link into a plain file
+	}
+	if existing.Mode != "" {
+		return parseMode(existing.Mode) // SFTP: listed, and chmod works
+	}
+	mk, ok := unwrap(c).(modeKeeper)
+	if !ok {
 		return 0, false
 	}
+	m, ok := mk.ModeOf(p)
+	if !ok || !mk.CanChmod(p, m) {
+		return 0, false
+	}
+	return m, true
+}
+
+// parseMode turns an ls-style mode such as "-rwxr-sr-x" into 02755.
+func parseMode(s string) (uint32, bool) {
+	if len(s) != 10 || !strings.ContainsRune("-dlbcps", rune(s[0])) {
+		return 0, false
+	}
+	special := [9]uint32{2: 0o4000, 5: 0o2000, 8: 0o1000}
 	var m uint32
 	for i, ch := range s[1:] {
-		if ch != '-' {
-			m |= 1 << uint(8-i)
+		bit := uint32(1) << uint(8-i)
+		switch {
+		case ch == '-':
+		case ch == rune("rwxrwxrwx"[i]):
+			m |= bit
+		case (i == 2 || i == 5) && ch == 's', i == 8 && ch == 't':
+			m |= bit | special[i]
+		case (i == 2 || i == 5) && ch == 'S', i == 8 && ch == 'T':
+			m |= special[i]
+		default:
+			return 0, false
 		}
 	}
 	return m, true

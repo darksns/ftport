@@ -166,6 +166,10 @@ export function TrustCert(arg1, arg2) {
   return window['go']['main']['App']['TrustCert'](arg1, arg2);
 }
 
+export function TrustHostKey(arg1, arg2) {
+  return window['go']['main']['App']['TrustHostKey'](arg1, arg2);
+}
+
 export function Upload(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['Upload'](arg1, arg2, arg3, arg4);
 }

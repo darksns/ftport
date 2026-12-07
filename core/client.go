@@ -135,6 +135,14 @@ func (g *guarded) RemoveDir(p string) error {
 	return g.Client.RemoveDir(p)
 }
 
+// unwrap returns the protocol client under the permission guard.
+func unwrap(c Client) Client {
+	if g, ok := c.(*guarded); ok {
+		return g.Client
+	}
+	return c
+}
+
 // timeKeeper is implemented by clients that can tell whether the modification
 // times they list are exact to the second and can be set after an upload.
 type timeKeeper interface{ ExactTimes() bool }
@@ -142,10 +150,7 @@ type timeKeeper interface{ ExactTimes() bool }
 // ExactTimes reports whether remote modification times can be compared with
 // local ones for equality. Clients that do not say are assumed exact.
 func ExactTimes(c Client) bool {
-	if g, ok := c.(*guarded); ok {
-		c = g.Client
-	}
-	if t, ok := c.(timeKeeper); ok {
+	if t, ok := unwrap(c).(timeKeeper); ok {
 		return t.ExactTimes()
 	}
 	return true

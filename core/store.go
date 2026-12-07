@@ -36,25 +36,26 @@ const (
 )
 
 type Site struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Folder       string   `json:"folder,omitempty"` // "Clienti/Farmerbit"
-	Protocol     Protocol `json:"protocol"`
-	Host         string   `json:"host"`
-	Port         int      `json:"port,omitempty"`
-	User         string   `json:"user,omitempty"`
-	Auth         AuthType `json:"auth,omitempty"`
-	KeyFile      string   `json:"keyFile,omitempty"`
-	RemotePath   string   `json:"remotePath,omitempty"`
-	LocalPath    string   `json:"localPath,omitempty"`
-	Notes        string   `json:"notes,omitempty"`
-	ReadOnly     bool     `json:"readOnly,omitempty"`
-	NoDelete     bool     `json:"noDelete,omitempty"`
-	InsecureTLS  bool     `json:"insecureTLS,omitempty"`
-	TrustedCert  string   `json:"trustedCert,omitempty"` // sha256 of an accepted certificate
-	DisableEPSV  bool     `json:"disableEPSV,omitempty"`
-	ImportedFrom string   `json:"importedFrom,omitempty"`
-	BackupAsked  bool     `json:"backupAsked,omitempty"` // the first-connect backup folder prompt was shown
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Folder         string   `json:"folder,omitempty"` // "Clienti/Farmerbit"
+	Protocol       Protocol `json:"protocol"`
+	Host           string   `json:"host"`
+	Port           int      `json:"port,omitempty"`
+	User           string   `json:"user,omitempty"`
+	Auth           AuthType `json:"auth,omitempty"`
+	KeyFile        string   `json:"keyFile,omitempty"`
+	RemotePath     string   `json:"remotePath,omitempty"`
+	LocalPath      string   `json:"localPath,omitempty"`
+	Notes          string   `json:"notes,omitempty"`
+	ReadOnly       bool     `json:"readOnly,omitempty"`
+	NoDelete       bool     `json:"noDelete,omitempty"`
+	InsecureTLS    bool     `json:"insecureTLS,omitempty"`
+	TrustedCert    string   `json:"trustedCert,omitempty"` // sha256 of an accepted certificate
+	DisableEPSV    bool     `json:"disableEPSV,omitempty"`
+	TrustedHostKey string   `json:"trustedHostKey,omitempty"` // SFTP host key accepted by the user: "type SHA256:…"
+	ImportedFrom   string   `json:"importedFrom,omitempty"`
+	BackupAsked    bool     `json:"backupAsked,omitempty"` // the first-connect backup folder prompt was shown
 }
 
 // FullPath is "Folder/Name", the human handle of a site.
@@ -215,6 +216,14 @@ func (st *Store) Find(ref string) (*Site, error) {
 	return nil, fmt.Errorf("site %q not found", ref)
 }
 
+// ClearTrustIfMoved forgets the accepted certificate and host key when a
+// site now points to another server: they belonged to the old one.
+func ClearTrustIfMoved(old Site, s *Site) {
+	if !strings.EqualFold(old.Host, s.Host) || old.Port != s.Port {
+		s.TrustedCert, s.TrustedHostKey = "", ""
+	}
+}
+
 func (st *Store) Upsert(s Site) *Site {
 	if s.ID == "" {
 		s.ID = NewID()
@@ -225,6 +234,7 @@ func (st *Store) Upsert(s Site) *Site {
 	s.Folder = CleanFolder(s.Folder)
 	for i := range st.Sites {
 		if st.Sites[i].ID == s.ID {
+			ClearTrustIfMoved(st.Sites[i], &s)
 			st.Sites[i] = s
 			return &st.Sites[i]
 		}

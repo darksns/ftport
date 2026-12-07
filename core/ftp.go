@@ -5,18 +5,107 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/textproto"
 	"path"
+	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/jlaffaye/ftp"
 )
 
 type ftpClient struct {
-	mu   sync.Mutex
-	conn *ftp.ServerConn
-	home string
+	mu      sync.Mutex
+	conn    *ftp.ServerConn
+	home    string
+	chmodOK int // SITE CHMOD: 0 not tried yet, 1 works, -1 does not
+}
+
+// control returns the library's control connection. jlaffaye/ftp has no
+// public way to send commands such as SITE CHMOD or to read permissions, so
+// we reach for its unexported field. If a library update changes it we get
+// nil and fall back to what the library offers (TestFTPControlConn notices).
+func control(sc *ftp.ServerConn) *textproto.Conn {
+	v := reflect.ValueOf(sc).Elem().FieldByName("conn")
+	if !v.IsValid() || v.Type() != reflect.TypeFor[*textproto.Conn]() {
+		return nil
+	}
+	return *(**textproto.Conn)(unsafe.Pointer(v.UnsafeAddr()))
+}
+
+// raw sends a command on the control connection and reads a 2xx reply.
+// Callers hold c.mu.
+func (c *ftpClient) raw(format string, args ...any) (string, error) {
+	for _, a := range args {
+		if s, ok := a.(string); ok && strings.ContainsAny(s, "\r\n") {
+			return "", errors.New("nome non valido")
+		}
+	}
+	tc := control(c.conn)
+	if tc == nil {
+		return "", errors.New("comando FTP non disponibile")
+	}
+	if _, err := tc.Cmd(format, args...); err != nil {
+		return "", err
+	}
+	_, msg, err := tc.ReadResponse(2)
+	return msg, err
+}
+
+// ModeOf reads a file's permissions: from the UNIX.mode fact of MLST or, on
+// servers without it, from the ls-style line STAT returns.
+func (c *ftpClient) ModeOf(p string) (uint32, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn.IsTimePreciseInList() {
+		if msg, err := c.raw("MLST %s", p); err == nil {
+			if m, ok := mlstMode(msg); ok {
+				return m, true
+			}
+		}
+	}
+	if msg, err := c.raw("STAT %s", p); err == nil {
+		for _, line := range strings.Split(msg, "\n") {
+			if f := strings.Fields(line); len(f) > 0 {
+				if m, ok := parseMode(f[0]); ok {
+					return m, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func mlstMode(msg string) (uint32, bool) {
+	for _, line := range strings.Split(msg, "\n") {
+		for _, fact := range strings.Split(line, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(fact), "=")
+			if !ok || !strings.EqualFold(k, "unix.mode") {
+				continue
+			}
+			if m, err := strconv.ParseUint(v, 8, 32); err == nil {
+				return uint32(m) & 0o7777, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// CanChmod reports whether the server accepts SITE CHMOD. It is tried once
+// per connection, on p with the mode it already has, so nothing changes.
+func (c *ftpClient) CanChmod(p string, mode uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.chmodOK == 0 {
+		c.chmodOK = -1
+		if _, err := c.raw("SITE CHMOD %o %s", mode&0o7777, p); err == nil {
+			c.chmodOK = 1
+		}
+	}
+	return c.chmodOK == 1
 }
 
 func dialFTP(s *Site, pass string) (Client, error) {
@@ -191,7 +280,10 @@ func (c *ftpClient) ExactTimes() bool {
 }
 
 func (c *ftpClient) Chmod(p string, mode uint32) error {
-	return errors.New("chmod is not supported over FTP yet")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.raw("SITE CHMOD %o %s", mode&0o7777, p)
+	return err
 }
 func (c *ftpClient) Close() error {
 	c.mu.Lock()

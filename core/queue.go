@@ -48,16 +48,51 @@ type Queue struct {
 	mu       sync.Mutex
 	jobs     []*Job
 	wake     chan struct{}
+	workers  int // wanted
+	running  int // started and not yet stopped
 	OnChange func(Job)
 	Password func(siteID string) string // optional session password provider
 }
 
 func NewQueue(workers int) *Queue {
 	q := &Queue{wake: make(chan struct{}, 1)}
-	for i := 0; i < workers; i++ {
+	q.SetWorkers(workers)
+	return q
+}
+
+// SetWorkers changes the number of parallel transfers. Extra workers stop
+// after their current job.
+func (q *Queue) SetWorkers(n int) {
+	if n < 1 {
+		n = 1
+	}
+	q.mu.Lock()
+	q.workers = n
+	for q.running < n {
+		q.running++
 		go q.worker()
 	}
-	return q
+	q.mu.Unlock()
+	q.poke()
+}
+
+func (q *Queue) poke() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// retire reports whether this worker is one too many, and if so counts it
+// as stopped.
+func (q *Queue) retire() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.running > q.workers {
+		q.running--
+		return true
+	}
+	return false
 }
 
 func (q *Queue) Add(site *Site, direction, local, remote string, policy Policy) Job {
@@ -71,10 +106,7 @@ func (q *Queue) AddJob(j *Job) Job {
 	snap := *j
 	q.mu.Unlock()
 	q.emit(snap)
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
+	q.poke()
 	return snap
 }
 
@@ -122,10 +154,7 @@ func (q *Queue) Retry(id string) {
 	q.mu.Unlock()
 	if snap != nil {
 		q.emit(*snap)
-		select {
-		case q.wake <- struct{}{}:
-		default:
-		}
+		q.poke()
 	}
 }
 
@@ -169,23 +198,20 @@ func (q *Queue) worker() {
 		}
 	}
 	for {
+		if q.retire() {
+			closeAll()
+			q.poke() // other idle workers may have to stop too
+			return
+		}
 		j := q.next()
 		if j == nil {
 			closeAll()
 			<-q.wake
 			continue
 		}
-		// there may be more queued work for idle workers
-		select {
-		case q.wake <- struct{}{}:
-		default:
-		}
+		q.poke() // there may be more queued work for idle workers
 		q.run(j, conns)
-		// let other workers pick up queued work too
-		select {
-		case q.wake <- struct{}{}:
-		default:
-		}
+		q.poke() // let other workers pick up queued work too
 	}
 }
 

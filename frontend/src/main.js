@@ -317,9 +317,13 @@ async function openSite(id, password = '', remember = false, force = false) {
     const ci = raw.indexOf('CERT_UNTRUSTED:');
     let info = null;
     if (ci >= 0) { try { info = JSON.parse(raw.slice(ci + 15)); } catch (_) { /* ignore */ } }
-    t.error = info ? 'Certificato non verificato' : needsPassword(e) ? 'Password richiesta' : errMsg(e);
+    const hi = raw.indexOf('HOSTKEY_UNTRUSTED:');
+    let hk = null;
+    if (hi >= 0) { try { hk = JSON.parse(raw.slice(hi + 18)); } catch (_) { /* ignore */ } }
+    t.error = info ? 'Certificato non verificato' : hk ? 'Chiave del server da verificare' : needsPassword(e) ? 'Password richiesta' : errMsg(e);
     if (S.cur === t) renderFiles();
     if (info) certDialog(site, info);
+    else if (hk) hostKeyDialog(site, hk);
     else if (needsPassword(e)) passwordDialog(site, raw.includes(':') ? errMsg(e) : '');
   }
   renderTabs(); renderTree(); renderTop();
@@ -761,7 +765,7 @@ $('#files').addEventListener('contextmenu', (e) => {
     ['Scarica in…', () => action('downloadTo')],
     '-',
     ['Rinomina…', () => action('rename'), one && !ro ? '' : 'dis'],
-    S.site.protocol === 'sftp' ? ['Permessi…', () => action('chmod'), one && !ro ? '' : 'dis'] : null,
+    ['Permessi…', () => action('chmod'), one && !ro ? '' : 'dis'],
     ['Copia percorso', () => action('copyPath')],
     '-',
     ['Elimina…', () => action('delete'), ro || S.site.noDelete ? 'dis' : 'danger', '⌫'],
@@ -1002,6 +1006,22 @@ function certDialog(site, c) {
   ]);
 }
 
+// hostKeyDialog asks before trusting an SFTP server's key, the first time or
+// when it changed. Enter does not accept a changed key.
+function hostKeyDialog(site, k) {
+  dialog(k.changed ? 'La chiave del server è cambiata' : 'Chiave del server da verificare', `
+    <p${k.changed ? ' class="danger-t"' : ''}>${esc(k.reason)}.</p>
+    <div class="form" style="grid-template-columns:110px 1fr">
+      <label>Server</label><div>${esc(k.host)}</div>
+      <label>Tipo</label><div>${esc(k.keyType)}</div>
+      <label>Impronta</label><div class="hint" style="font-family:var(--mono);word-break:break-all;-webkit-user-select:text;user-select:text">${esc(k.fingerprint)}</div>
+    </div>
+    <p style="margin-top:12px">Se puoi, confronta l'impronta con quella indicata dal tuo hosting. Se la accetti, FTPort la ricorda per questo sito e ti avvisa se cambia.</p>`, [
+    { label: 'Annulla' },
+    { label: k.changed ? 'Accetta comunque' : 'Accetta e connetti', cls: k.changed ? 'danger' : 'primary', fn: async () => { await Go.TrustHostKey(site.id, k.keyType + ' ' + k.fingerprint); openSite(site.id, '', false, true); } },
+  ]);
+}
+
 function moveSiteDialog(site) {
   const opts = ['', ...S.store.folders].map((f) => `<option value="${esc(f)}" ${f === (site.folder || '') ? 'selected' : ''}>${f ? esc(f) : '— nessuna cartella —'}</option>`).join('');
   dialog(`Sposta “${site.name}”`, `<select class="plain" id="mf" style="width:100%">${opts}</select>`, [
@@ -1091,10 +1111,10 @@ async function settingsDialog() {
       <span></span><div class="hint">Es. Visual Studio Code, Cursor, Sublime Text, Nova. Vuoto = app predefinita per il tipo di file.</div>
       <label>Scarica in</label><div class="row2"><input type="text" id="s_dl" value="${esc(s.downloadDir)}" style="flex:1"><button class="btn" id="pickDl">Scegli…</button></div>
       <label>Trasferimenti</label><select id="s_workers">${[1, 2, 3, 4, 5, 6, 8].map((n) => `<option ${n === s.workers ? 'selected' : ''}>${n}</option>`).join('')}</select>
-      <span></span><div class="hint">Numero di trasferimenti in parallelo (effettivo al riavvio).</div>
+      <span></span><div class="hint">Numero di trasferimenti in parallelo.</div>
       <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_hidden" ${s.showHidden ? 'checked' : ''}> Mostra file nascosti</label>
       <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_atomic" ${s.atomicUploads ? 'checked' : ''}> Caricamento sicuro</label>
-      <span></span><div class="hint">Carica in un file temporaneo e lo rinomina solo a fine trasferimento: il sito non vede mai file a metà. Su FTP i file già esistenti vengono sovrascritti direttamente per non perdere i loro permessi.</div>
+      <span></span><div class="hint">Carica in un file temporaneo e lo rinomina solo a fine trasferimento: il sito non vede mai file a metà. I file sostituiti mantengono i loro permessi; sui server FTP che non permettono di leggerli o cambiarli vengono sovrascritti direttamente.</div>
     </div>`, [
     { label: 'Annulla' },
     { label: 'Salva', cls: 'primary', fn: async (o) => {

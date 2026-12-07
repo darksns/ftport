@@ -49,7 +49,15 @@ func TestEditUploadsOnSave(t *testing.T) {
 	os.WriteFile(tmp, []byte("modificato\n"), 0o600)
 	os.Rename(tmp, s.Local)
 	time.Sleep(1500 * time.Millisecond)
-	_, c, err := ed.connect(site)
+	st, err := LoadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := st.Find(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Connect(ref, os.Getenv("FTPORT_PASSWORD"))
 	if err != nil {
 		t.Fatal(err)
 	}

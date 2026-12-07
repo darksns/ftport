@@ -55,7 +55,7 @@ Files (relative paths are resolved against the site's remote path or home):
   ftport mkdir <site> <path>
   ftport mv    <site> <from> <to> [--force]   (fails if <to> exists, unless --force)
   ftport rm    <site> <path> [--recursive]
-  ftport chmod <site> <mode> <path>      (SFTP only, e.g. 644)
+  ftport chmod <site> <mode> <path>      (e.g. 644; FTP needs SITE CHMOD on the server)
 `
 
 type args struct {
@@ -153,6 +153,10 @@ func connect(ref string) (*core.Site, core.Client) {
 	if errors.As(err, &ce) {
 		fail(fmt.Errorf("connecting to %s: %s (%s; fingerprint %s)", s.FullPath(), core.CertHint, ce.Info.Reason, ce.Info.Fingerprint))
 	}
+	var he *core.HostKeyError
+	if errors.As(err, &he) {
+		fail(fmt.Errorf("connecting to %s: %s (%s; %s %s)", s.FullPath(), core.HostKeyHint, he.Info.Reason, he.Info.KeyType, he.Info.Fingerprint))
+	}
 	if err != nil {
 		fail(fmt.Errorf("connecting to %s: %w", s.FullPath(), err))
 	}
@@ -218,6 +222,26 @@ func setField(s *core.Site, k, v string) error {
 		s.DisableEPSV = b()
 	default:
 		return fmt.Errorf("unknown field %q", k)
+	}
+	return nil
+}
+
+// cliMayChange refuses edits that weaken a site's protection. The CLI is
+// driven by agents and these settings are there to keep them in check, so
+// loosening them is left to the FTPort app.
+func cliMayChange(before, after core.Site, hasPassword bool) error {
+	app := "can only be changed in the FTPort app"
+	switch {
+	case before.ReadOnly && !after.ReadOnly:
+		return fmt.Errorf("readOnly %s", app)
+	case before.NoDelete && !after.NoDelete:
+		return fmt.Errorf("noDelete %s", app)
+	case !before.InsecureTLS && after.InsecureTLS:
+		return fmt.Errorf("insecureTLS %s", app)
+	case hasPassword && !strings.EqualFold(before.Host, after.Host):
+		return fmt.Errorf("host %s while a password is saved (it would be sent to the new host)", app)
+	case before.Protocol != core.ProtoFTP && after.Protocol == core.ProtoFTP:
+		return errors.New("switching to plain FTP (unencrypted) can only be done in the FTPort app")
 	}
 	return nil
 }
@@ -582,6 +606,7 @@ func sites(a args) {
 			if err != nil {
 				return err
 			}
+			before := *s
 			for _, kv := range a.pos[2:] {
 				i := strings.IndexByte(kv, '=')
 				if i < 0 {
@@ -594,6 +619,10 @@ func sites(a args) {
 			if !validProto(s.Protocol) {
 				return fmt.Errorf("invalid protocol %q", s.Protocol)
 			}
+			if err := cliMayChange(before, *s, core.HasPassword(s.ID)); err != nil {
+				return err
+			}
+			core.ClearTrustIfMoved(before, s)
 			saved = *s
 			return nil
 		})
@@ -615,6 +644,9 @@ func sites(a args) {
 			s, err := st.Find(a.pos[1])
 			if err != nil {
 				return err
+			}
+			if s.ReadOnly || s.NoDelete {
+				return fmt.Errorf("%s is protected (readOnly/noDelete): remove it from the FTPort app", s.FullPath())
 			}
 			name = s.FullPath()
 			st.Delete(s.ID)

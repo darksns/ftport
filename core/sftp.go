@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,40 +26,148 @@ type sftpClient struct {
 	home string
 }
 
+// knownHostsFile is where earlier versions recorded hosts on first use. It
+// is still read, but new keys are accepted per site (Site.TrustedHostKey).
 func knownHostsFile() string { return filepath.Join(DataDir(), "known_hosts") }
 
-// hostKeyCallback trusts a host on first use and rejects changed keys.
-func hostKeyCallback() ssh.HostKeyCallback {
-	return func(host string, remote net.Addr, key ssh.PublicKey) error {
-		f := knownHostsFile()
-		files := []string{}
-		for _, p := range []string{f, filepath.Join(os.Getenv("HOME"), ".ssh", "known_hosts")} {
-			if _, err := os.Stat(p); err == nil {
-				files = append(files, p)
-			}
+func knownHostsFiles() []string {
+	files := []string{}
+	for _, p := range []string{knownHostsFile(), filepath.Join(os.Getenv("HOME"), ".ssh", "known_hosts")} {
+		if _, err := os.Stat(p); err == nil {
+			files = append(files, p)
 		}
-		if len(files) > 0 {
-			cb, err := knownhosts.New(files...)
-			if err == nil {
-				err = cb(host, remote, key)
-				if err == nil {
-					return nil
-				}
-				var ke *knownhosts.KeyError
-				if errors.As(err, &ke) && len(ke.Want) > 0 {
-					return fmt.Errorf("HOST KEY CHANGED for %s: refusing to connect (remove the old line from %s if this is expected)", host, f)
-				}
-			}
-		}
-		os.MkdirAll(filepath.Dir(f), 0o700)
-		fh, err := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer fh.Close()
-		_, err = fh.WriteString(knownhosts.Line([]string{knownhosts.Normalize(host)}, key) + "\n")
-		return err
 	}
+	return files
+}
+
+// HostKeyInfo describes an SSH host key the user has not accepted yet.
+type HostKeyInfo struct {
+	Host        string `json:"host"`
+	KeyType     string `json:"keyType"`
+	Fingerprint string `json:"fingerprint"` // "SHA256:…"
+	Changed     bool   `json:"changed"`     // a different key was known for this host
+	Reason      string `json:"reason"`
+}
+
+// HostKeyError stops an SFTP connection until the user accepts the key.
+type HostKeyError struct{ Info HostKeyInfo }
+
+func (e *HostKeyError) Error() string {
+	b, _ := json.Marshal(e.Info)
+	return "HOSTKEY_UNTRUSTED:" + string(b)
+}
+
+const HostKeyHint = "the server's SSH host key is not trusted yet: open the site in the FTPort app to review and accept it"
+
+// TrustedKey is how an accepted host key is stored on a site.
+func TrustedKey(keyType, fingerprint string) string { return keyType + " " + fingerprint }
+
+// hostKeyCallback accepts the key the user accepted for this site, or one
+// listed in known_hosts (~/.ssh/known_hosts and FTPort's own). Anything else
+// stops with a HostKeyError, so the app can show the fingerprint and ask, as
+// it does for FTPS certificates. A known_hosts file that cannot be parsed is
+// skipped: its hosts count as unknown and are asked about, never accepted.
+func hostKeyCallback(s *Site) ssh.HostKeyCallback {
+	return func(host string, remote net.Addr, key ssh.PublicKey) error {
+		fp := ssh.FingerprintSHA256(key)
+		if s.TrustedHostKey == TrustedKey(key.Type(), fp) {
+			return nil
+		}
+		known := false
+		for _, f := range knownHostsFiles() {
+			cb, err := knownhosts.New(f)
+			if err != nil {
+				continue
+			}
+			err = cb(host, remote, key)
+			if err == nil {
+				return nil
+			}
+			var re *knownhosts.RevokedError
+			if errors.As(err, &re) {
+				return fmt.Errorf("la chiave del server %s è revocata in %s", host, f)
+			}
+			var ke *knownhosts.KeyError
+			if errors.As(err, &ke) && len(ke.Want) > 0 {
+				known = true
+			}
+		}
+		info := HostKeyInfo{Host: host, KeyType: key.Type(), Fingerprint: fp, Changed: known || s.TrustedHostKey != ""}
+		if info.Changed {
+			info.Reason = "ATTENZIONE: la chiave del server è diversa da quella conosciuta. Succede se il server è stato reinstallato o cambiato, ma anche se qualcuno si sta intromettendo nella connessione"
+		} else {
+			info.Reason = "prima connessione a questo server: controlla che l'impronta sia quella del tuo hosting"
+		}
+		return &HostKeyError{info}
+	}
+}
+
+// probeKey matches no known key: checking it against known_hosts makes the
+// library list the keys it knows for a host.
+type probeKey struct{}
+
+func (probeKey) Type() string                        { return "ftport-probe" }
+func (probeKey) Marshal() []byte                     { return []byte("ftport-probe") }
+func (probeKey) Verify([]byte, *ssh.Signature) error { return errors.New("probe key") }
+
+// hostKeyAlgorithms lists the algorithms of the host keys already known for
+// addr, so the server presents one of those rather than another type, which
+// would look like a changed key. Nil when none is known.
+func hostKeyAlgorithms(s *Site, addr string, port int) []string {
+	types := map[string]bool{}
+	if t, _, ok := strings.Cut(s.TrustedHostKey, " "); ok {
+		types[t] = true
+	}
+	remote := &net.TCPAddr{IP: net.IPv4zero, Port: port}
+	for _, f := range knownHostsFiles() {
+		cb, err := knownhosts.New(f)
+		if err != nil {
+			continue
+		}
+		var ke *knownhosts.KeyError
+		if errors.As(cb(addr, remote, probeKey{}), &ke) {
+			for _, k := range ke.Want {
+				types[k.Key.Type()] = true
+			}
+		}
+	}
+	if types[ssh.KeyAlgoRSA] { // an RSA key is signed with SHA-2 nowadays
+		types[ssh.KeyAlgoRSASHA512], types[ssh.KeyAlgoRSASHA256] = true, true
+	}
+	var out []string
+	for _, a := range ssh.SupportedAlgorithms().HostKeys {
+		if types[a] && !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// passwordAnswers answers keyboard-interactive prompts with the password,
+// but not prompts for a one-time code or other visible input: the password
+// would end up in a 2FA field. Such a prompt sets *other.
+func passwordAnswers(pass string, other *bool) ssh.KeyboardInteractiveChallenge {
+	return func(user, instr string, qs []string, echos []bool) ([]string, error) {
+		ans := make([]string, len(qs))
+		for i, q := range qs {
+			if (i < len(echos) && echos[i]) || looksLikeOTP(q) {
+				*other = true
+				return nil, errors.New("prompt is not a password")
+			}
+			ans[i] = pass
+		}
+		return ans, nil
+	}
+}
+
+func looksLikeOTP(q string) bool {
+	q = strings.ToLower(q)
+	for _, w := range []string{"code", "codice", "verification", "verifica", "token", "otp", "one-time", "2fa", "authenticator"} {
+		if strings.Contains(q, w) {
+			return true
+		}
+	}
+	return false
 }
 
 func dialSFTP(s *Site, pass string) (Client, error) {
@@ -88,27 +198,37 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 	}
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" && (s.Auth == AuthAgent || s.Auth == AuthKey) {
 		if conn, err := net.Dial("unix", sock); err == nil {
+			defer conn.Close() // only needed while authenticating
 			auths = append(auths, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
 		}
 	}
+	otherPrompt := false
 	if pass != "" {
-		auths = append(auths, ssh.Password(pass),
-			ssh.KeyboardInteractive(func(user, instr string, qs []string, echos []bool) ([]string, error) {
-				ans := make([]string, len(qs))
-				for i := range qs {
-					ans[i] = pass
-				}
-				return ans, nil
-			}))
+		auths = append(auths, ssh.Password(pass), ssh.KeyboardInteractive(passwordAnswers(pass, &otherPrompt)))
 	}
+	addr := net.JoinHostPort(s.Host, strconv.Itoa(port))
 	cfg := &ssh.ClientConfig{
-		User:            s.User,
-		Auth:            auths,
-		HostKeyCallback: hostKeyCallback(),
-		Timeout:         20 * time.Second,
+		User:              s.User,
+		Auth:              auths,
+		HostKeyCallback:   hostKeyCallback(s),
+		HostKeyAlgorithms: hostKeyAlgorithms(s, addr, port),
+		Timeout:           20 * time.Second,
 	}
-	sc, err := ssh.Dial("tcp", net.JoinHostPort(s.Host, strconv.Itoa(port)), cfg)
+	sc, err := ssh.Dial("tcp", addr, cfg)
+	if err != nil && cfg.HostKeyAlgorithms != nil && strings.Contains(err.Error(), "no common algorithm for host key") {
+		// the server no longer has a key of the types we know: let it
+		// choose, the callback will report the key as changed
+		cfg.HostKeyAlgorithms = nil
+		sc, err = ssh.Dial("tcp", addr, cfg)
+	}
 	if err != nil {
+		var he *HostKeyError
+		if errors.As(err, &he) {
+			return nil, he
+		}
+		if otherPrompt {
+			return nil, errors.New("il server chiede un codice di verifica (autenticazione a due fattori) oltre alla password: FTPort non lo supporta, usa una chiave SSH")
+		}
 		return nil, err
 	}
 	c, err := sftp.NewClient(sc, sftp.UseConcurrentWrites(true))

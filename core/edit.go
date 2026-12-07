@@ -69,19 +69,32 @@ type Editor struct {
 	sessions map[string]*EditSession // by local path
 	watcher  *fsnotify.Watcher
 	dirs     map[string]int
+	conns    map[string]*editConn // by site id
 	OnChange func(EditSession)
 	Password func(siteID string) string
-	App      func() string                              // editor app name; "" = macOS default
-	Launch   func(local string) error                   // overrides how the file is opened (tests)
-	Dial     func(siteID string) (*Site, Client, error) // overrides how sites are reached (tests)
+	App      func() string                                  // editor app name; "" = macOS default
+	Launch   func(local string) error                       // overrides how the file is opened (tests)
+	FindSite func(id string) (*Site, error)                 // overrides the site lookup (tests)
+	Dial     func(s *Site, password string) (Client, error) // overrides Connect (tests)
 }
+
+// editConn is a connection kept open between saves, so an upload does not
+// pay for a new login. It is closed after editIdle without use.
+type editConn struct {
+	c    Client
+	refs int
+	dead bool
+	idle *time.Timer
+}
+
+const editIdle = 60 * time.Second
 
 func NewEditor() (*Editor, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
 	}
-	e := &Editor{sessions: map[string]*EditSession{}, watcher: w, dirs: map[string]int{}}
+	e := &Editor{sessions: map[string]*EditSession{}, watcher: w, dirs: map[string]int{}, conns: map[string]*editConn{}}
 	go e.loop()
 	return e, nil
 }
@@ -108,24 +121,121 @@ func editLocalPath(site *Site, remote string) (string, bool) {
 	return filepath.Join(site.LocalPath, filepath.FromSlash(strings.TrimPrefix(r, "/"))), true
 }
 
-func (e *Editor) connect(siteID string) (*Site, Client, error) {
-	if e.Dial != nil {
-		return e.Dial(siteID)
+func (e *Editor) site(id string) (*Site, error) {
+	if e.FindSite != nil {
+		return e.FindSite(id)
 	}
 	st, err := LoadStore()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	site, err := st.Find(siteID)
-	if err != nil {
-		return nil, nil, err
+	return st.Find(id)
+}
+
+// acquire returns a connection to the site: the kept one if there is one
+// (reused is then true), otherwise a new one.
+func (e *Editor) acquire(site *Site) (ec *editConn, reused bool, err error) {
+	take := func(ec *editConn) { // with e.mu held
+		ec.refs++
+		if ec.idle != nil {
+			ec.idle.Stop()
+			ec.idle = nil
+		}
 	}
+	e.mu.Lock()
+	if ec := e.conns[site.ID]; ec != nil {
+		take(ec)
+		e.mu.Unlock()
+		return ec, true, nil
+	}
+	e.mu.Unlock()
 	pw := ""
 	if e.Password != nil {
 		pw = e.Password(site.ID)
 	}
-	c, err := Connect(site, pw)
-	return site, c, err
+	dial := Connect
+	if e.Dial != nil {
+		dial = e.Dial
+	}
+	c, err := dial(site, pw)
+	if err != nil {
+		return nil, false, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ec := e.conns[site.ID]; ec != nil { // another upload connected meanwhile
+		go c.Close()
+		take(ec)
+		return ec, false, nil
+	}
+	ec = &editConn{c: c, refs: 1}
+	e.conns[site.ID] = ec
+	return ec, false, nil
+}
+
+// release hands the connection back: a broken one is closed once nobody uses
+// it, a good one is kept for editIdle.
+func (e *Editor) release(siteID string, ec *editConn, broken bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ec.refs--
+	if broken && !ec.dead {
+		ec.dead = true
+		if e.conns[siteID] == ec {
+			delete(e.conns, siteID)
+		}
+	}
+	if ec.refs > 0 {
+		return
+	}
+	if ec.dead {
+		go ec.c.Close()
+		return
+	}
+	ec.idle = time.AfterFunc(editIdle, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if ec.refs == 0 && !ec.dead {
+			ec.dead = true
+			if e.conns[siteID] == ec {
+				delete(e.conns, siteID)
+			}
+			go ec.c.Close()
+		}
+	})
+}
+
+// DropConn closes the kept connection to a site, e.g. after its settings
+// changed.
+func (e *Editor) DropConn(siteID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ec := e.conns[siteID]; ec != nil {
+		delete(e.conns, siteID)
+		ec.dead = true
+		if ec.idle != nil {
+			ec.idle.Stop()
+		}
+		if ec.refs == 0 {
+			go ec.c.Close()
+		}
+	}
+}
+
+// withConn runs fn on a connection to the site. If a kept connection fails
+// (the server may have closed it while idle) fn runs once more on a new one.
+func (e *Editor) withConn(site *Site, fn func(Client) error) error {
+	for attempt := 1; ; attempt++ {
+		ec, reused, err := e.acquire(site)
+		if err != nil {
+			return err
+		}
+		err = fn(ec.c)
+		e.release(site.ID, ec, err != nil)
+		if err == nil || !reused || attempt == 2 {
+			return err
+		}
+	}
 }
 
 // Open downloads the remote file, opens it in the editor and starts watching.
@@ -133,11 +243,10 @@ func (e *Editor) connect(siteID string) (*Site, Client, error) {
 // not upload (e.g. the site's local folder is the user's project), mode says
 // which one wins; with EditAsk Open returns a *LocalDiffersError instead.
 func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
-	site, c, err := e.connect(siteID)
+	site, err := e.site(siteID)
 	if err != nil {
 		return EditSession{}, err
 	}
-	defer c.Close()
 	local, keep := editLocalPath(site, remote)
 	dirMode, fileMode := os.FileMode(0o700), os.FileMode(0o600)
 	if keep {
@@ -147,7 +256,7 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 		return EditSession{}, err
 	}
 	var buf bytes.Buffer
-	if err := c.Retrieve(remote, &buf); err != nil {
+	if err := e.withConn(site, func(c Client) error { buf.Reset(); return c.Retrieve(remote, &buf) }); err != nil {
 		return EditSession{}, err
 	}
 	serverHash := sha256.Sum256(buf.Bytes())
@@ -168,9 +277,13 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 			if fi, err := os.Stat(local); err == nil {
 				d.LocalMod = fi.ModTime()
 			}
-			if re, err := c.Stat(remote); err == nil {
-				d.RemoteMod = re.ModTime
-			}
+			e.withConn(site, func(c Client) error {
+				re, err := c.Stat(remote)
+				if err == nil {
+					d.RemoteMod = re.ModTime
+				}
+				return nil
+			})
 			return EditSession{}, &LocalDiffersError{d}
 		}
 	}
@@ -331,19 +444,20 @@ func (e *Editor) uploadOnce(local string) {
 	e.emit(snap)
 
 	err = func() error {
-		_, c, err := e.connect(siteID)
+		site, err := e.site(siteID)
 		if err != nil {
 			return err
 		}
-		defer c.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		var n int64
-		var existing *Entry
-		if e, err := c.Stat(remote); err == nil {
-			existing = &e
-		}
-		return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}}, LoadSettings().AtomicUploads, existing)
+		return e.withConn(site, func(c Client) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			var n int64
+			var existing *Entry
+			if e, err := c.Stat(remote); err == nil {
+				existing = &e
+			}
+			return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}}, LoadSettings().AtomicUploads, existing)
+		})
 	}()
 
 	e.mu.Lock()

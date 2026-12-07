@@ -21,12 +21,14 @@ type memFS struct {
 	exact      bool                // what ExactTimes reports
 	canSetTime bool                // whether SetModTime works (MFMT)
 	storeHook  func(p string)      // called at the start of every Store
+	dials      int32               // connections opened by the editor
 }
 
 type memFile struct {
 	data []byte
 	mod  time.Time
 	dir  bool
+	mode uint32
 }
 
 func newMemFS() *memFS {
@@ -106,7 +108,11 @@ func (c memClient) Store(p string, r io.Reader) error {
 	}
 	c.fs.mu.Lock()
 	defer c.fs.mu.Unlock()
-	c.fs.files[path.Clean(p)] = &memFile{data: data, mod: time.Now()}
+	mode := uint32(0o644) // a new file gets the server's default
+	if f := c.fs.files[path.Clean(p)]; f != nil {
+		mode = f.mode // written in place: same file, same permissions
+	}
+	c.fs.files[path.Clean(p)] = &memFile{data: data, mod: time.Now(), mode: mode}
 	return nil
 }
 
@@ -139,10 +145,18 @@ func (c memClient) Rename(a, b string) error {
 }
 
 func (c memClient) Replace(tmp, target string) error { return c.Rename(tmp, target) }
-func (c memClient) Chmod(string, uint32) error       { return nil }
-func (c memClient) Home() string                     { return "/" }
-func (c memClient) Close() error                     { return nil }
-func (c memClient) ExactTimes() bool                 { return c.fs.exact }
+func (c memClient) Chmod(p string, m uint32) error {
+	c.fs.mu.Lock()
+	defer c.fs.mu.Unlock()
+	if f := c.fs.files[path.Clean(p)]; f != nil {
+		f.mode = m
+		return nil
+	}
+	return fmt.Errorf("%s: %w", p, ErrNotFound)
+}
+func (c memClient) Home() string     { return "/" }
+func (c memClient) Close() error     { return nil }
+func (c memClient) ExactTimes() bool { return c.fs.exact }
 
 func (c memClient) SetModTime(p string, t time.Time) error {
 	if !c.fs.canSetTime {
@@ -254,7 +268,11 @@ func newTestEditor(t *testing.T, fs *memFS, site *Site) *Editor {
 		t.Fatal(err)
 	}
 	ed.Launch = func(string) error { return nil }
-	ed.Dial = func(string) (*Site, Client, error) { return site, memClient{fs}, nil }
+	ed.FindSite = func(string) (*Site, error) { return site, nil }
+	ed.Dial = func(*Site, string) (Client, error) {
+		atomic.AddInt32(&fs.dials, 1)
+		return memClient{fs}, nil
+	}
 	return ed
 }
 

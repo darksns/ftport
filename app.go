@@ -224,6 +224,9 @@ func (a *App) dropConn(id string) {
 		delete(a.conns, id)
 	}
 	a.mu.Unlock()
+	if a.editor != nil {
+		a.editor.DropConn(id)
+	}
 }
 
 func (a *App) site(id string) (*core.Site, error) {
@@ -251,8 +254,12 @@ func (a *App) client(id string) (*core.Site, core.Client, error) {
 		return s, nil, err
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if existing := a.conns[id]; existing != nil { // another call connected meanwhile
+		go c.Close()
+		return s, existing, nil
+	}
 	a.conns[id] = c
-	a.mu.Unlock()
 	return s, c, nil
 }
 
@@ -277,7 +284,7 @@ func isPermanent(err error) bool {
 	if errors.Is(err, core.ErrReadOnly) || errors.Is(err, core.ErrNoDelete) || errors.Is(err, core.ErrNotFound) {
 		return true
 	}
-	if strings.Contains(err.Error(), "CERT_UNTRUSTED") {
+	if strings.Contains(err.Error(), "CERT_UNTRUSTED") || strings.Contains(err.Error(), "HOSTKEY_UNTRUSTED") {
 		return true
 	}
 	m := strings.ToLower(err.Error())
@@ -337,6 +344,20 @@ func (a *App) TrustCert(id, fingerprint string) error {
 			return err
 		}
 		s.TrustedCert = fingerprint
+		return nil
+	})
+}
+
+// TrustHostKey remembers the SSH host key ("type SHA256:…") the user
+// accepted for this site.
+func (a *App) TrustHostKey(id, key string) error {
+	a.dropConn(id)
+	return core.Update(func(st *core.Store) error {
+		s, err := st.Find(id)
+		if err != nil {
+			return err
+		}
+		s.TrustedHostKey = key
 		return nil
 	})
 }
@@ -577,7 +598,13 @@ func (a *App) CloseEdit(id string) {
 
 func (a *App) GetSettings() core.Settings { return core.LoadSettings() }
 
-func (a *App) SaveSettings(s core.Settings) error { return core.SaveSettings(s) }
+func (a *App) SaveSettings(s core.Settings) error {
+	if err := core.SaveSettings(s); err != nil {
+		return err
+	}
+	a.queue.SetWorkers(s.Workers)
+	return nil
+}
 
 func (a *App) PickApp() string {
 	f, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Scegli l'editor", DefaultDirectory: "/Applications"})

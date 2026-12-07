@@ -243,6 +243,7 @@ export namespace core {
 	    insecureTLS?: boolean;
 	    trustedCert?: string;
 	    disableEPSV?: boolean;
+	    trustedHostKey?: string;
 	    importedFrom?: string;
 	    backupAsked?: boolean;
 	
@@ -269,6 +270,7 @@ export namespace core {
 	        this.insecureTLS = source["insecureTLS"];
 	        this.trustedCert = source["trustedCert"];
 	        this.disableEPSV = source["disableEPSV"];
+	        this.trustedHostKey = source["trustedHostKey"];
 	        this.importedFrom = source["importedFrom"];
 	        this.backupAsked = source["backupAsked"];
 	    }
@@ -334,6 +336,7 @@ export namespace main {
 	    insecureTLS?: boolean;
 	    trustedCert?: string;
 	    disableEPSV?: boolean;
+	    trustedHostKey?: string;
 	    importedFrom?: string;
 	    backupAsked?: boolean;
 	    path: string;
@@ -362,6 +365,7 @@ export namespace main {
 	        this.insecureTLS = source["insecureTLS"];
 	        this.trustedCert = source["trustedCert"];
 	        this.disableEPSV = source["disableEPSV"];
+	        this.trustedHostKey = source["trustedHostKey"];
 	        this.importedFrom = source["importedFrom"];
 	        this.backupAsked = source["backupAsked"];
 	        this.path = source["path"];

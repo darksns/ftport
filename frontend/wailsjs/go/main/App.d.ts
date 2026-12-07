@@ -85,6 +85,8 @@ export function SyncStart(arg1:main.SyncRequest):Promise<void>;
 
 export function TrustCert(arg1:string,arg2:string):Promise<void>;
 
+export function TrustHostKey(arg1:string,arg2:string):Promise<void>;
+
 export function Upload(arg1:string,arg2:Array<string>,arg3:string,arg4:string):Promise<void>;
 
 export function UploadConflicts(arg1:string,arg2:Array<string>,arg3:string):Promise<Array<string>>;

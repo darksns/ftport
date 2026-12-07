@@ -6,7 +6,7 @@ Client FTP / FTPS / SFTP per macOS in Go + Wails v2, più una CLI `ftport` con o
 
 - `main.go`, `app.go`: app Wails. `App` espone al frontend i metodi pubblici (bindings), gli eventi vanno via `runtime.EventsEmit` (`job`, `edit`).
 - `core/`: tutta la logica condivisa tra app e CLI.
-  - `client.go`: interfaccia `Client` indipendente dal protocollo, `Connect(site, password)`; `ftp.go` (FTP/FTPS, TLS limitato a 1.2 per evitare l'errore 451 negli upload), `sftp.go`, `certs.go` (certificati FTPS non fidati → errore `CERT_UNTRUSTED:{json}`).
+  - `client.go`: interfaccia `Client` indipendente dal protocollo, `Connect(site, password)`; `ftp.go` (FTP/FTPS, TLS limitato a 1.2 per evitare l'errore 451 negli upload; `SITE CHMOD` e lettura dei permessi con MLST/STAT passano dal campo non esportato `conn` di jlaffaye/ftp, controllato da `TestFTPControlConn`), `sftp.go` (chiavi host accettate per sito in `trustedHostKey` o presenti in known_hosts, altrimenti errore `HOSTKEY_UNTRUSTED:{json}` e l'app chiede; niente più accettazione automatica al primo collegamento), `certs.go` (certificati FTPS non fidati → errore `CERT_UNTRUSTED:{json}`).
   - `store.go`: siti e cartelle (`sites.json`), password nel Portachiavi (servizio `FTPort`, migrazione da `Ponte`).
   - `settings.go`: impostazioni dell'app (`settings.json`).
   - `queue.go`, `transfer.go`: coda trasferimenti, policy di sovrascrittura, upload atomici.
@@ -43,10 +43,13 @@ wails build -clean && go build -o build/bin/ftport ./cmd/ftport
 - **Modifica remota**: se il sito ha `localPath`, la copia va in `localPath/<percorso relativo a remotePath>` e resta dopo la chiusura (fa da backup); se il file è fuori da `remotePath` o non c'è `localPath`, va in `~/Library/Caches/FTPort/edit/<id-sito>/…` e viene cancellata alla chiusura. Se la copia locale esiste già ed è diversa da quella del server (e non è stata caricata da questa sessione), `Editor.Open` non la sovrascrive: restituisce `LOCAL_DIFFERS:{json}` e l'app chiede se aprire la copia locale (`mode` "local", caricata al primo salvataggio) o quella del server ("server"). Gli upload di uno stesso file sono in serie: un salvataggio durante un upload viene caricato subito dopo.
 - **Primo collegamento**: se il sito non ha `localPath` e `backupAsked` è falso, compare un popup che propone `~/FTPort-backup/<cartella>/<sito>`. È facoltativo e viene mostrato una volta sola.
 - `localPath` è anche la cartella proposta nella sincronizzazione.
-- Siti `readOnly` / `noDelete`: rispettarli sia nell'app sia nella CLI.
+- Siti `readOnly` / `noDelete`: rispettarli sia nell'app sia nella CLI. La CLI non può allentare le protezioni (`cliMayChange`: togliere readOnly/noDelete, attivare insecureTLS, cambiare host con password salvata, passare a FTP in chiaro) né eliminare siti protetti: si fa dall'app.
+- **Caricamento sicuro**: file temporaneo + rinomina; per sostituire un file esistente ne copia prima i permessi (SFTP dal listing, FTP con MLST/STAT + `SITE CHMOD`). Se non si possono leggere o impostare, o il file è un link, lo sovrascrive direttamente.
+- Cambiare host o porta di un sito (`Store.Upsert`, `sites set`) azzera certificato e chiave host accettati.
+- L'editor tiene aperta una connessione per sito per 60 secondi dopo l'ultimo uso (`Editor.withConn`); `App.dropConn` la chiude. Il numero di trasferimenti paralleli si applica subito (`Queue.SetWorkers`).
 - Confronto date ("solo se diversi", sync): se il server FTP non elenca i secondi (MLSD) o non permette di impostare la data (MFMT), `ExactTimes` è falso e si ricarica solo un file locale più recente di quello remoto, altrimenti ogni sync ricaricherebbe tutto.
 - Nuovo file, rinomina (app) e `ftport mv` (senza `--force`) non sovrascrivono mai un elemento esistente.
-- `core/mem_test.go` ha un `Client` in memoria (`memFS`) per testare trasferimenti, sync e modifica remota senza server.
+- `core/mem_test.go` ha un `Client` in memoria (`memFS`) per testare trasferimenti, sync e modifica remota senza server; `core/robust_test.go` ha un server FTP finto e i test delle chiavi host.
 - Un sito si identifica con id, `"Cartella/Nome"` o nome univoco (`Store.Find`).
 
 ## Convenzioni
