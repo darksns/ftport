@@ -389,7 +389,9 @@ func (a *App) Chmod(id, p, mode string) error {
 
 // ---------- transfers ----------
 
-func (a *App) Download(id string, remotes []string, localDir string) error {
+// Download queues remote paths for download into localDir
+// (the default download folder when empty).
+func (a *App) Download(id string, remotes []string, localDir string, policy string) error {
 	s, err := a.site(id)
 	if err != nil {
 		return err
@@ -398,55 +400,126 @@ func (a *App) Download(id string, remotes []string, localDir string) error {
 		localDir = core.LoadSettings().DownloadDir
 	}
 	for _, r := range remotes {
-		a.queue.Add(s, "download", localDir, r)
+		a.queue.Add(s, "download", localDir, r, core.Policy(policy))
 	}
 	return nil
 }
 
-// DownloadTo asks for a destination folder first.
-func (a *App) DownloadTo(id string, remotes []string) error {
-	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Scarica in…", CanCreateDirectories: true})
-	if err != nil || dir == "" {
-		return nil
+func (a *App) DownloadConflicts(remotes []string, localDir string) []string {
+	if localDir == "" {
+		localDir = core.LoadSettings().DownloadDir
 	}
-	return a.Download(id, remotes, dir)
+	return core.DownloadConflicts(remotes, localDir)
 }
 
-func (a *App) Upload(id string, locals []string, remoteDir string) error {
+func (a *App) Upload(id string, locals []string, remoteDir string, policy string) error {
 	s, err := a.site(id)
 	if err != nil {
 		return err
 	}
 	for _, l := range locals {
-		a.queue.Add(s, "upload", l, path.Join(remoteDir, "/"))
+		a.queue.Add(s, "upload", l, path.Clean(remoteDir), core.Policy(policy))
 	}
 	return nil
 }
 
-// UploadPick opens a file chooser and queues the selection.
-func (a *App) UploadPick(id, remoteDir string, folders bool) error {
-	var picks []string
+func (a *App) UploadConflicts(id string, locals []string, remoteDir string) ([]string, error) {
+	var out []string
+	err := a.withClient(id, func(s *core.Site, c core.Client) error {
+		out = core.UploadConflicts(c, locals, remoteDir)
+		return nil
+	})
+	return out, err
+}
+
+// PickUpload opens a chooser for files (or one folder) to upload.
+func (a *App) PickUpload(folders bool) []string {
 	if folders {
 		d, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Carica cartella"})
 		if err != nil || d == "" {
-			return nil
+			return []string{}
 		}
-		picks = []string{d}
-	} else {
-		var err error
-		picks, err = runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: "Carica file"})
-		if err != nil || len(picks) == 0 {
-			return nil
-		}
+		return []string{d}
 	}
-	return a.Upload(id, picks, remoteDir)
+	picks, err := runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: "Carica file"})
+	if err != nil || picks == nil {
+		return []string{}
+	}
+	return picks
 }
 
-func (a *App) Jobs() []core.Job            { return a.queue.Jobs() }
-func (a *App) CancelJob(id string)         { a.queue.Cancel(id) }
-func (a *App) RetryJob(id string)          { a.queue.Retry(id) }
-func (a *App) ClearFinishedJobs()          { a.queue.ClearFinished() }
-func (a *App) RevealLocal(p string) error  { return exec.Command("open", "-R", p).Run() }
+// ---------- sync ----------
+
+type SyncRequest struct {
+	SiteID    string   `json:"siteId"`
+	Local     string   `json:"local"`
+	Remote    string   `json:"remote"`
+	Direction string   `json:"direction"` // up | down
+	Delete    bool     `json:"delete"`
+	Exclude   []string `json:"exclude"`
+}
+
+func (a *App) checkSync(r SyncRequest) error {
+	if r.Local == "" || r.Remote == "" {
+		return errors.New("indica la cartella locale e quella remota")
+	}
+	if r.Direction != "up" && r.Direction != "down" {
+		return errors.New("direzione non valida")
+	}
+	s, err := a.site(r.SiteID)
+	if err != nil {
+		return err
+	}
+	if r.Direction == "up" && s.ReadOnly {
+		return core.ErrReadOnly
+	}
+	if r.Direction == "up" && r.Delete && s.NoDelete {
+		return errors.New("questo sito vieta le eliminazioni: togli \"elimina i file in più\"")
+	}
+	return nil
+}
+
+func (a *App) SyncPlan(r SyncRequest) (core.SyncSummary, error) {
+	if err := a.checkSync(r); err != nil {
+		return core.SyncSummary{}, err
+	}
+	var items []core.Item
+	err := a.withClient(r.SiteID, func(s *core.Site, c core.Client) error {
+		var err error
+		items, err = core.PlanSync(c, r.Local, r.Remote, r.Direction, r.Delete, r.Exclude)
+		return err
+	})
+	return core.Summarize(items), err
+}
+
+func (a *App) SyncStart(r SyncRequest) error {
+	if err := a.checkSync(r); err != nil {
+		return err
+	}
+	s, err := a.site(r.SiteID)
+	if err != nil {
+		return err
+	}
+	if s.LocalPath != r.Local {
+		core.Update(func(st *core.Store) error {
+			if x, err := st.Find(s.ID); err == nil {
+				x.LocalPath = r.Local
+			}
+			return nil
+		})
+	}
+	a.queue.AddJob(&core.Job{SiteID: s.ID, SiteName: s.FullPath(), Direction: "sync-" + r.Direction,
+		Local: r.Local, Remote: r.Remote, Delete: r.Delete, Exclude: r.Exclude, Policy: core.PolicyChanged})
+	return nil
+}
+
+func (a *App) DefaultExcludes() []string { return core.DefaultSyncExcludes }
+
+func (a *App) Jobs() []core.Job           { return a.queue.Jobs() }
+func (a *App) CancelJob(id string)        { a.queue.Cancel(id) }
+func (a *App) RetryJob(id string)         { a.queue.Retry(id) }
+func (a *App) ClearFinishedJobs()         { a.queue.ClearFinished() }
+func (a *App) RevealLocal(p string) error { return exec.Command("open", "-R", p).Run() }
 
 // ---------- remote editing ----------
 

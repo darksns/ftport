@@ -160,6 +160,28 @@ func (c *ftpClient) Rename(a, b string) error {
 	defer c.mu.Unlock()
 	return c.conn.Rename(a, b)
 }
+func (c *ftpClient) Replace(tmp, target string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.conn.Rename(tmp, target); err != nil {
+		// some servers refuse to rename over an existing file
+		if derr := c.conn.Delete(target); derr != nil {
+			return err
+		}
+		return c.conn.Rename(tmp, target)
+	}
+	return nil
+}
+
+func (c *ftpClient) SetModTime(p string, t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.conn.IsSetTimeSupported() {
+		return errors.New("MFMT not supported")
+	}
+	return c.conn.SetTime(p, t)
+}
+
 func (c *ftpClient) Chmod(p string, mode uint32) error {
 	return errors.New("chmod is not supported over FTP yet")
 }

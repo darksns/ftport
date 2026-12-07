@@ -115,11 +115,36 @@ export namespace core {
 	        this.missingPassword = source["missingPassword"];
 	    }
 	}
+	export class Item {
+	    action: string;
+	    rel: string;
+	    local: string;
+	    remote: string;
+	    size: number;
+	    reason?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Item(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.action = source["action"];
+	        this.rel = source["rel"];
+	        this.local = source["local"];
+	        this.remote = source["remote"];
+	        this.size = source["size"];
+	        this.reason = source["reason"];
+	    }
+	}
 	export class Job {
 	    id: string;
 	    siteId: string;
 	    siteName: string;
 	    direction: string;
+	    policy?: string;
+	    delete?: boolean;
+	    exclude?: string[];
 	    local: string;
 	    remote: string;
 	    status: string;
@@ -144,6 +169,9 @@ export namespace core {
 	        this.siteId = source["siteId"];
 	        this.siteName = source["siteName"];
 	        this.direction = source["direction"];
+	        this.policy = source["policy"];
+	        this.delete = source["delete"];
+	        this.exclude = source["exclude"];
 	        this.local = source["local"];
 	        this.remote = source["remote"];
 	        this.status = source["status"];
@@ -180,6 +208,7 @@ export namespace core {
 	    workers: number;
 	    downloadDir: string;
 	    showHidden: boolean;
+	    atomicUploads: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -191,6 +220,7 @@ export namespace core {
 	        this.workers = source["workers"];
 	        this.downloadDir = source["downloadDir"];
 	        this.showHidden = source["showHidden"];
+	        this.atomicUploads = source["atomicUploads"];
 	    }
 	}
 	export class Site {
@@ -238,6 +268,44 @@ export namespace core {
 	        this.disableEPSV = source["disableEPSV"];
 	        this.importedFrom = source["importedFrom"];
 	    }
+	}
+	export class SyncSummary {
+	    transfers: number;
+	    bytes: number;
+	    deletes: number;
+	    mkdirs: number;
+	    items: Item[];
+	
+	    static createFrom(source: any = {}) {
+	        return new SyncSummary(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.transfers = source["transfers"];
+	        this.bytes = source["bytes"];
+	        this.deletes = source["deletes"];
+	        this.mkdirs = source["mkdirs"];
+	        this.items = this.convertValues(source["items"], Item);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 
 }
@@ -325,6 +393,28 @@ export namespace main {
 		    }
 		    return a;
 		}
+	}
+	export class SyncRequest {
+	    siteId: string;
+	    local: string;
+	    remote: string;
+	    direction: string;
+	    delete: boolean;
+	    exclude: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new SyncRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.siteId = source["siteId"];
+	        this.local = source["local"];
+	        this.remote = source["remote"];
+	        this.direction = source["direction"];
+	        this.delete = source["delete"];
+	        this.exclude = source["exclude"];
+	    }
 	}
 
 }

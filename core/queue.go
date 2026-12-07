@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,7 +23,10 @@ type Job struct {
 	ID         string    `json:"id"`
 	SiteID     string    `json:"siteId"`
 	SiteName   string    `json:"siteName"`
-	Direction  string    `json:"direction"` // upload | download
+	Direction  string    `json:"direction"` // upload | download | sync-up | sync-down
+	Policy     Policy    `json:"policy,omitempty"`
+	Delete     bool      `json:"delete,omitempty"`  // sync: remove extra files on the destination
+	Exclude    []string  `json:"exclude,omitempty"` // sync: name patterns to skip
 	Local      string    `json:"local"`
 	Remote     string    `json:"remote"`
 	Status     JobStatus `json:"status"`
@@ -55,11 +60,12 @@ func NewQueue(workers int) *Queue {
 	return q
 }
 
-func (q *Queue) Add(site *Site, direction, local, remote string) Job {
-	j := &Job{
-		ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Direction: direction,
-		Local: local, Remote: remote, Status: JobQueued, Created: time.Now(),
-	}
+func (q *Queue) Add(site *Site, direction, local, remote string, policy Policy) Job {
+	return q.AddJob(&Job{SiteID: site.ID, SiteName: site.FullPath(), Direction: direction, Local: local, Remote: remote, Policy: policy})
+}
+
+func (q *Queue) AddJob(j *Job) Job {
+	j.ID, j.Status, j.Created = NewID(), JobQueued, time.Now()
 	q.mu.Lock()
 	q.jobs = append(q.jobs, j)
 	snap := *j
@@ -223,10 +229,20 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 				q.emit(s)
 			}
 		}
-		if j.Direction == "upload" {
-			err = Upload(ctx, c, j.Local, j.Remote, prog)
-		} else {
-			err = Download(ctx, c, j.Remote, j.Local, prog)
+		opts := Opts{Policy: j.Policy, Atomic: LoadSettings().AtomicUploads}
+		switch j.Direction {
+		case "upload":
+			err = Upload(ctx, c, j.Local, j.Remote, opts, prog)
+		case "download":
+			err = Download(ctx, c, j.Remote, j.Local, opts, prog)
+		case "sync-up", "sync-down":
+			var items []Item
+			items, err = PlanSync(c, j.Local, j.Remote, strings.TrimPrefix(j.Direction, "sync-"), j.Delete, j.Exclude)
+			if err == nil {
+				err = Run(ctx, c, items, opts, prog)
+			}
+		default:
+			err = fmt.Errorf("unknown job type %q", j.Direction)
 		}
 		if err != nil && !errors.Is(err, context.Canceled) {
 			// connection may be broken: drop it so the next job reconnects

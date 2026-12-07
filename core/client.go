@@ -32,6 +32,10 @@ type Client interface {
 	RemoveDir(p string) error
 	Rename(from, to string) error
 	Chmod(p string, mode uint32) error
+	// Replace renames tmp over target, replacing it if it exists.
+	Replace(tmp, target string) error
+	// SetModTime sets a file's modification time when the server allows it.
+	SetModTime(p string, t time.Time) error
 	Home() string
 	Close() error
 }
@@ -93,6 +97,18 @@ func (g *guarded) Rename(a, b string) error {
 		return ErrReadOnly
 	}
 	return g.Client.Rename(a, b)
+}
+func (g *guarded) Replace(a, b string) error {
+	if g.site.ReadOnly {
+		return ErrReadOnly
+	}
+	return g.Client.Replace(a, b)
+}
+func (g *guarded) SetModTime(p string, t time.Time) error {
+	if g.site.ReadOnly {
+		return ErrReadOnly
+	}
+	return g.Client.SetModTime(p, t)
 }
 func (g *guarded) Chmod(p string, m uint32) error {
 	if g.site.ReadOnly {

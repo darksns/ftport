@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f8cff"/>
+      <stop offset="1" stop-color="#1747c9"/>
+    </linearGradient>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#0a2a7a" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g transform="translate(0,-30)" filter="url(#sh)" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round">
+    <!-- arch -->
+    <path d="M232 600 Q512 250 792 600" stroke-width="44"/>
+    <!-- deck -->
+    <path d="M196 600 H828" stroke-width="44"/>
+    <!-- hangers -->
+    <path d="M372 600 V470 M512 600 V428 M652 600 V470" stroke-width="26"/>
+    <!-- piers -->
+    <path d="M300 600 V700 M724 600 V700" stroke-width="40"/>
+  </g>
+  <!-- reflection -->
+  <path d="M250 760 H400 M470 760 H554 M624 760 H774" stroke="#ffffff" stroke-opacity="0.18" stroke-width="18" stroke-linecap="round"/>
+</svg>

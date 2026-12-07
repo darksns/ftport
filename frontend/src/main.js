@@ -8,22 +8,24 @@ const S = {
   store: { folders: [], sites: [] },
   open: new Set(JSON.parse(localStorage.getItem('openFolders') || '[]')),
   filter: '',
-  site: null,        // active site object
   connected: new Set(),
-  root: '/',
-  cwd: '/',
-  entries: [],
-  sel: new Set(),
-  anchor: null,
   sort: { key: 'name', dir: 1 },
-  loading: false,
   editingPath: false,
   jobs: new Map(),
   edits: new Map(),
-  tab: 'queue',
+  tab: 'queue',          // bottom panel
+  tabs: [],              // open sites
+  cur: null,             // active tab
   history: JSON.parse(localStorage.getItem('lastPaths') || '{}'),
   settings: {},
 };
+
+// Per-tab state lives on tab objects; S.site, S.cwd… read the active tab.
+const blankTab = () => ({ key: Math.random().toString(36).slice(2), site: null, root: '/', cwd: '/', entries: [], sel: new Set(), anchor: null, loading: false, error: '', stale: false });
+S.cur = blankTab();
+for (const k of ['site', 'root', 'cwd', 'entries', 'sel', 'anchor', 'loading']) {
+  Object.defineProperty(S, k, { get: () => S.cur[k], set: (v) => { S.cur[k] = v; } });
+}
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -74,7 +76,7 @@ document.querySelector('#app').innerHTML = `
     <div class="resizer" id="sideRes"></div>
   </aside>
   <section class="main">
-    <div class="topbar"><div class="title" id="title">Ponte</div><div class="sub" id="sub"></div><div class="spacer"></div><span id="status"></span></div>
+    <div class="topbar"><div class="tabbar" id="tabbar"></div><div class="sub" id="sub"></div><span id="status"></span></div>
     <div class="toolbar" id="toolbar"></div>
     <div class="files" id="files"></div>
     <div class="bottom">
@@ -89,7 +91,8 @@ document.querySelector('#app').innerHTML = `
 // ---------------------------------------------------------------- sidebar
 async function loadStore() {
   try { S.store = await Go.GetStore(); } catch (e) { toast(errMsg(e), true); }
-  if (S.site) S.site = S.store.sites.find((s) => s.id === S.site.id) || null;
+  for (const t of S.tabs) t.site = S.store.sites.find((s) => s.id === t.site.id) || t.site;
+  renderTabs();
   renderTree();
   renderTop();
 }
@@ -144,7 +147,7 @@ function siteRow(s, depth, showFolder = false) {
   const active = S.site?.id === s.id;
   return `<div class="tree-row site ${active ? 'active' : ''}" draggable="true" data-site="${esc(s.id)}" style="padding-left:${20 + depth * 14}px" title="${esc((s.user ? s.user + '@' : '') + s.host)}">
     <span class="ico">${icon('server')}</span><span class="label">${esc(showFolder ? s.path : s.name)}</span>
-    ${S.connected.has(s.id) ? '<span class="dot"></span>' : ''}<span class="proto">${protoLabel(s.protocol)}</span></div>`;
+    ${tabFor(s.id) && S.connected.has(s.id) ? '<span class="dot"></span>' : ''}<span class="proto">${protoLabel(s.protocol)}</span></div>`;
 }
 
 $('#search').addEventListener('input', (e) => { S.filter = e.target.value; renderTree(); });
@@ -182,7 +185,7 @@ $('#tree').addEventListener('contextmenu', (e) => {
       '-',
       ['Elimina sito…', () => confirmDialog(`Eliminare “${site.name}”?`, 'Verrà rimossa anche la password dal Portachiavi.', 'Elimina', async () => {
         await Go.DeleteSite(site.id);
-        if (S.site?.id === site.id) { S.site = null; renderFiles(); renderToolbar(); }
+        const t = tabFor(site.id); if (t) closeTab(t);
         loadStore();
       }), 'danger'],
     ]);
@@ -276,68 +279,111 @@ root.style.setProperty('--bottomh', (localStorage.getItem('bottomh') || 190) + '
 resizer($('#sideRes'), (e) => { const w = Math.max(190, Math.min(520, e.clientX)); root.style.setProperty('--sidew', w + 'px'); localStorage.setItem('sidew', w); });
 resizer($('#botRes'), (e) => { const h = Math.max(90, Math.min(innerHeight - 220, innerHeight - e.clientY)); root.style.setProperty('--bottomh', h + 'px'); localStorage.setItem('bottomh', h); });
 
-// ---------------------------------------------------------------- connection
-async function openSite(id, password = '', remember = false) {
+// ---------------------------------------------------------------- tabs & connection
+function activate(t) {
+  S.cur = t;
+  S.editingPath = false;
+  renderTabs(); renderTree(); renderTop(); renderToolbar(); renderFiles();
+  if (t.stale && t.site && S.connected.has(t.site.id)) { t.stale = false; navigateTab(t, t.cwd); }
+}
+
+function tabFor(siteId) { return S.tabs.find((t) => t.site?.id === siteId); }
+
+// openSite shows the site in its tab (creating one if needed) and connects.
+// force reconnects even if the tab is already connected.
+async function openSite(id, password = '', remember = false, force = false) {
   const site = S.store.sites.find((s) => s.id === id);
   if (!site) return;
-  S.site = site;
-  S.entries = []; S.sel.clear();
-  S.loading = true;
-  renderTree(); renderTop(); renderToolbar(); renderFiles();
+  let t = tabFor(id);
+  if (!t) {
+    t = S.tabs.length === 0 ? S.cur : blankTab();
+    if (!S.tabs.includes(t)) S.tabs.push(t);
+    t.site = site;
+  }
+  t.site = site;
+  activate(t);
+  if (!force && !password && S.connected.has(id) && !t.error) return;
+  t.entries = []; t.sel = new Set(); t.loading = true; t.error = '';
+  if (S.cur === t) { renderToolbar(); renderFiles(); }
   try {
-    S.root = await Go.Connect(id, password, remember);
+    t.root = await Go.Connect(id, password, remember);
     S.connected.add(id);
-    const last = S.history[id];
-    await navigate(last || S.root, true);
+    await navigateTab(t, S.history[id] || t.root, true);
     if (password && remember) loadStore();
   } catch (e) {
-    S.loading = false;
-    renderFiles();
+    t.loading = false;
     const raw = rawErr(e);
     const ci = raw.indexOf('CERT_UNTRUSTED:');
-    if (ci >= 0) {
-      let info = null;
-      try { info = JSON.parse(raw.slice(ci + 15)); } catch (_) { /* fall through */ }
-      if (info) { renderFiles('Certificato non verificato'); certDialog(site, info); renderTree(); renderTop(); return; }
-    }
-    if (needsPassword(e)) {
-      passwordDialog(site, rawErr(e).includes(':') ? errMsg(e) : '');
-    } else {
-      renderFiles(errMsg(e));
-    }
+    let info = null;
+    if (ci >= 0) { try { info = JSON.parse(raw.slice(ci + 15)); } catch (_) { /* ignore */ } }
+    t.error = info ? 'Certificato non verificato' : needsPassword(e) ? 'Password richiesta' : errMsg(e);
+    if (S.cur === t) renderFiles();
+    if (info) certDialog(site, info);
+    else if (needsPassword(e)) passwordDialog(site, raw.includes(':') ? errMsg(e) : '');
   }
-  renderTree(); renderTop();
+  renderTabs(); renderTree(); renderTop();
+}
+
+function closeTab(t) {
+  const i = S.tabs.indexOf(t);
+  if (i < 0) return;
+  S.tabs.splice(i, 1);
+  const id = t.site?.id;
+  if (id && !tabFor(id)) { Go.Disconnect(id); S.connected.delete(id); }
+  if (S.cur === t) activate(S.tabs[Math.min(i, S.tabs.length - 1)] || blankTab());
+  else { renderTabs(); renderTree(); }
 }
 
 async function disconnect(id) {
+  S.tabs.filter((t) => t.site?.id === id).forEach(closeTab);
   await Go.Disconnect(id);
   S.connected.delete(id);
-  if (S.site?.id === id) { S.entries = []; S.site = null; renderFiles(); renderToolbar(); }
-  renderTree(); renderTop();
+  renderTabs(); renderTree(); renderTop();
 }
 
-async function navigate(path, fallback = false) {
-  if (!S.site) return;
-  const id = S.site.id;
-  S.loading = true; renderFiles();
+async function navigateTab(t, path, fallback = false) {
+  if (!t.site) return;
+  const id = t.site.id;
+  t.loading = true;
+  if (S.cur === t) renderFiles();
   try {
     const list = await Go.List(id, path);
-    if (S.site?.id !== id) return;
-    S.cwd = path; S.entries = list; S.sel.clear(); S.anchor = null;
+    t.cwd = path; t.entries = list; t.sel = new Set(); t.anchor = null; t.error = '';
     S.history[id] = path; localStorage.setItem('lastPaths', JSON.stringify(S.history));
   } catch (e) {
-    if (fallback && path !== S.root) return navigate(S.root);
+    if (fallback && path !== t.root) return navigateTab(t, t.root);
     toast(errMsg(e), true);
   }
-  S.loading = false;
-  renderToolbar(); renderFiles();
+  t.loading = false;
+  if (S.cur === t) { renderToolbar(); renderFiles(); }
 }
+const navigate = (path, fallback) => navigateTab(S.cur, path, fallback);
 const refresh = () => navigate(S.cwd);
+
+function renderTabs() {
+  const bar = $('#tabbar');
+  if (!S.tabs.length) { bar.innerHTML = '<div class="app-title">Ponte</div>'; return; }
+  bar.innerHTML = S.tabs.map((t) => {
+    const s = t.site;
+    const live = S.connected.has(s.id) && !t.error;
+    return `<div class="ttab ${t === S.cur ? 'on' : ''}" data-k="${t.key}" title="${esc(s.path)} — ${esc((s.user ? s.user + '@' : '') + s.host)}">
+      <span class="tdot ${live ? 'live' : ''}"></span><span class="tname">${esc(s.name)}</span>
+      <span class="tclose" data-close="1" title="Chiudi (⌘W)">${icon('close', 'sm')}</span></div>`;
+  }).join('');
+}
+
+$('#tabbar').addEventListener('mousedown', (e) => {
+  const el = e.target.closest('.ttab');
+  if (!el) return;
+  const t = S.tabs.find((x) => x.key === el.dataset.k);
+  if (!t) return;
+  if (e.target.closest('[data-close]') || e.button === 1) { e.preventDefault(); closeTab(t); return; }
+  if (t !== S.cur) activate(t);
+});
 
 // ---------------------------------------------------------------- top + toolbar
 function renderTop() {
   const s = S.site;
-  $('#title').textContent = s ? s.name : 'Ponte';
   $('#sub').textContent = s ? `${(s.user ? s.user + '@' : '') + s.host}${s.port ? ':' + s.port : ''} · ${protoLabel(s.protocol)}` : '';
   let st = '';
   if (s) {
@@ -369,6 +415,7 @@ function renderToolbar() {
     <button class="btn" data-a="upload" title="Carica file">${icon('upload')}<span>Carica</span></button>
     <button class="btn" data-a="download" title="Scarica nella cartella predefinita" ${S.sel.size ? '' : 'disabled'}>${icon('download')}<span>Scarica</span></button>
     <button class="btn" data-a="edit" title="Modifica con l'editor (si ricarica al salvataggio)" ${one && !one.isDir ? '' : 'disabled'}>${icon('edit')}<span>Modifica</span></button>
+    <button class="btn" data-a="sync" title="Sincronizza una cartella locale con il server">${icon('sync')}<span>Sincronizza</span></button>
     <span class="sep-v"></span>
     <button class="btn icon" data-a="mkdir" title="Nuova cartella">${icon('folderPlus')}</button>
     <button class="btn icon danger" data-a="delete" title="Elimina (⌫)" ${S.sel.size ? '' : 'disabled'}>${icon('trash')}</button>`;
@@ -409,16 +456,22 @@ async function action(a, arg) {
         if (!e) return;
         return e.isDir ? navigate(e.path) : action('edit', e);
       }
-      case 'upload': return Go.UploadPick(s.id, S.cwd, false);
-      case 'uploadFolder': return Go.UploadPick(s.id, S.cwd, true);
-      case 'download': if (sel.length) { await Go.Download(s.id, sel.map((e) => e.path), ''); switchTab('queue'); } return;
-      case 'downloadTo': if (sel.length) { await Go.DownloadTo(s.id, sel.map((e) => e.path)); switchTab('queue'); } return;
+      case 'upload': { const p = await Go.PickUpload(false); if (p.length) await queueUpload(s, p, S.cwd); return; }
+      case 'uploadFolder': { const p = await Go.PickUpload(true); if (p.length) await queueUpload(s, p, S.cwd); return; }
+      case 'download': if (sel.length) await queueDownload(s, sel.map((e) => e.path), ''); return;
+      case 'downloadTo': {
+        if (!sel.length) return;
+        const dir = await Go.PickDir();
+        if (dir) await queueDownload(s, sel.map((e) => e.path), dir);
+        return;
+      }
+      case 'sync': return syncDialog(s);
       case 'edit': {
         const e = arg || sel[0];
         if (!e || e.isDir) return;
         await Go.Edit(s.id, e.path);
         toast(`Aperto ${e.name}: ogni salvataggio viene caricato sul server`);
-        switchTab('edits');
+        switchPanel('edits');
         return;
       }
       case 'mkdir':
@@ -451,6 +504,103 @@ async function action(a, arg) {
   } catch (e) { toast(errMsg(e), true); }
 }
 
+// ---------------------------------------------------------------- transfers
+// Ask what to do when some items already exist at the destination.
+function askPolicy(names, where) {
+  return new Promise((resolve) => {
+    const list = names.slice(0, 8).map((n) => `<li>${esc(n)}</li>`).join('') + (names.length > 8 ? `<li class="muted">e altri ${names.length - 8}…</li>` : '');
+    const o = dialog(names.length === 1 ? `“${names[0]}” esiste già` : `${names.length} elementi esistono già`, `
+      <p>Esistono già ${esc(where)}:</p><ul class="names">${list}</ul>
+      <p class="hint">Per le cartelle la scelta vale per ogni file al loro interno.</p>`, [
+      { label: 'Annulla', fn: () => resolve(null) },
+      { label: 'Salta esistenti', fn: () => resolve('skip') },
+      { label: 'Solo se diversi', fn: () => resolve('changed') },
+      { label: 'Sostituisci', cls: 'primary', fn: () => resolve('overwrite') },
+    ]);
+    new MutationObserver((_, obs) => { if (!o.isConnected) { obs.disconnect(); resolve(null); } }).observe(document.body, { childList: true });
+  });
+}
+
+async function queueUpload(site, paths, target) {
+  let policy = 'overwrite';
+  const conflicts = await Go.UploadConflicts(site.id, paths, target);
+  if (conflicts.length) {
+    policy = await askPolicy(conflicts, `in ${target}`);
+    if (!policy) return;
+  }
+  await Go.Upload(site.id, paths, target, policy);
+  switchPanel('queue');
+  toast(`${paths.length === 1 ? baseName(paths[0]) : paths.length + ' elementi'} in coda verso ${target}`);
+}
+
+async function queueDownload(site, remotes, dir) {
+  let policy = 'overwrite';
+  const conflicts = await Go.DownloadConflicts(remotes, dir);
+  if (conflicts.length) {
+    policy = await askPolicy(conflicts, dir ? `in ${dir}` : 'nella cartella dei download');
+    if (!policy) return;
+  }
+  await Go.Download(site.id, remotes, dir, policy);
+  switchPanel('queue');
+}
+
+// ---------------------------------------------------------------- sync
+async function syncDialog(site) {
+  const ex = (await Go.DefaultExcludes()).join(', ');
+  let planned = null;
+  const o = dialog(`Sincronizza ${site.name}`, `
+    <div class="form">
+      <label>Cartella locale</label><div class="row2"><input type="text" id="y_local" value="${esc(site.localPath || '')}" placeholder="/Users/…/progetto" spellcheck="false" style="flex:1"><button class="btn" id="y_pick">Scegli…</button></div>
+      <label>Cartella remota</label><input type="text" id="y_remote" value="${esc(S.cwd)}" spellcheck="false">
+      <label>Direzione</label><div class="seg">
+        <label><input type="radio" name="y_dir" value="up" checked> ${icon('upload')} Locale → server</label>
+        <label><input type="radio" name="y_dir" value="down"> ${icon('download')} Server → locale</label></div>
+      <span></span><label class="chk"><input type="checkbox" id="y_del"> Elimina i file che non esistono nell'origine</label>
+      <label>Escludi</label><input type="text" id="y_ex" value="${esc(ex)}" spellcheck="false">
+      <span></span><div class="hint">Vengono copiati solo i file nuovi o diversi (dimensione o data). Nomi separati da virgola, sono ammessi * e ?.</div>
+    </div>
+    <div id="y_res"></div>`, [
+    { label: 'Annulla' },
+    { label: 'Anteprima', fn: async (o) => { await preview(o); return true; } },
+    { label: 'Sincronizza', cls: 'primary', fn: async (o) => {
+      const r = req(o);
+      if (!planned || JSON.stringify(planned) !== JSON.stringify(r)) { await preview(o); return true; }
+      await Go.SyncStart(r);
+      switchPanel('queue');
+      toast('Sincronizzazione in coda');
+    } },
+  ]);
+  const req = (o) => ({
+    siteId: site.id, local: $('#y_local', o).value.trim(), remote: $('#y_remote', o).value.trim(),
+    direction: o.querySelector('input[name=y_dir]:checked').value, delete: $('#y_del', o).checked,
+    exclude: $('#y_ex', o).value.split(',').map((x) => x.trim()).filter(Boolean),
+  });
+  const syncDel = () => {
+    const up = o.querySelector('input[name=y_dir]:checked').value === 'up';
+    const blocked = up && (site.noDelete || site.readOnly);
+    $('#y_del', o).disabled = blocked;
+    if (blocked) $('#y_del', o).checked = false;
+    planned = null; $('#y_res', o).innerHTML = '';
+  };
+  o.querySelectorAll('input').forEach((i) => i.addEventListener('input', () => { planned = null; $('#y_res', o).innerHTML = ''; }));
+  o.querySelectorAll('input[name=y_dir]').forEach((i) => i.addEventListener('change', syncDel));
+  syncDel();
+  $('#y_pick', o).onclick = async () => { const d = await Go.PickDir(); if (d) { $('#y_local', o).value = d; planned = null; } };
+
+  async function preview(o) {
+    const r = req(o);
+    $('#y_res', o).innerHTML = '<div class="nothing">Confronto in corso…</div>';
+    const p = await Go.SyncPlan(r);
+    planned = r;
+    const verb = { upload: ['upload', 'carica'], download: ['download', 'scarica'], 'delete-remote': ['trash', 'elimina dal server'], 'delete-local': ['trash', 'elimina in locale'], 'mkdir-remote': ['folderPlus', 'crea cartella'], 'mkdir-local': ['folderPlus', 'crea cartella'] };
+    const rows = p.items.filter((i) => !i.action.startsWith('mkdir')).slice(0, 300).map((i) => `
+      <div class="pl ${i.action.startsWith('delete') ? 'del' : ''}">${icon(verb[i.action][0], 'sm')}<span class="pr">${esc(i.rel)}</span><span class="muted">${esc(i.reason || '')}${i.size ? ' · ' + fmtSize(i.size) : ''}</span></div>`).join('');
+    $('#y_res', o).innerHTML = p.transfers + p.deletes === 0
+      ? '<div class="plan-sum ok">Già sincronizzato: nessuna differenza.</div>'
+      : `<div class="plan-sum">${p.transfers} file da ${r.direction === 'up' ? 'caricare' : 'scaricare'} (${fmtSize(p.bytes)})${p.deletes ? ` · <b class="danger-t">${p.deletes} da eliminare</b>` : ''}</div><div class="plan">${rows}</div>`;
+  }
+}
+
 // ---------------------------------------------------------------- file list
 function sorted() {
   const { key, dir } = S.sort;
@@ -467,6 +617,7 @@ function sorted() {
 }
 
 function renderFiles(error) {
+  error = error ?? S.cur.error;
   const el = $('#files');
   if (!S.site) {
     el.innerHTML = `<div class="empty"><h2>Ponte</h2>Seleziona un sito per collegarti, oppure aggiungine uno.
@@ -497,7 +648,7 @@ $('#files').addEventListener('click', (e) => {
   if (b === 'new') return editSiteDialog({});
   if (b === 'fz') return doImport('filezilla');
   if (b === 'tr') return doImport('transmit');
-  if (b === 'retry') return openSite(S.site.id);
+  if (b === 'retry') return openSite(S.site.id, '', false, true);
   if (b === 'editsite') return editSiteDialog(S.site);
   const th = e.target.closest('th[data-k]');
   if (th) {
@@ -574,6 +725,15 @@ $('#files').addEventListener('contextmenu', (e) => {
 
 // keyboard
 addEventListener('keydown', (e) => {
+  if (!document.querySelector('.overlay') && e.metaKey && !e.shiftKey && !e.altKey) {
+    if (e.key === 'w' && S.tabs.length) { e.preventDefault(); return closeTab(S.cur); }
+    if (/^[1-9]$/.test(e.key) && S.tabs[+e.key - 1]) { e.preventDefault(); return activate(S.tabs[+e.key - 1]); }
+  }
+  if (e.ctrlKey && e.key === 'Tab' && S.tabs.length > 1) {
+    e.preventDefault();
+    const i = S.tabs.indexOf(S.cur);
+    return activate(S.tabs[(i + (e.shiftKey ? -1 : 1) + S.tabs.length) % S.tabs.length]);
+  }
   if (document.querySelector('.overlay') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
   if (!S.site) return;
   const list = sorted();
@@ -605,13 +765,13 @@ OnFileDrop((x, y, paths) => {
     const en = S.entries.find((e) => e.path === row.dataset.p);
     if (en?.isDir) target = en.path;
   }
-  Go.Upload(S.site.id, paths, target).then(() => { switchTab('queue'); toast(`${paths.length} elementi in coda verso ${target}`); }).catch((e) => toast(errMsg(e), true));
+  queueUpload(S.site, paths, target).catch((e) => toast(errMsg(e), true));
 }, false);
 addEventListener('dragenter', (e) => { if (e.dataTransfer?.types?.includes('Files')) $('#files').classList.add('dropping'); });
 addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('#files').classList.remove('dropping'); });
 
 // ---------------------------------------------------------------- bottom panel
-function switchTab(t) { S.tab = t; renderBottom(); }
+function switchPanel(t) { S.tab = t; renderBottom(); }
 
 function renderBottom() {
   const jobs = [...S.jobs.values()];
@@ -628,11 +788,12 @@ function renderBottom() {
     p.innerHTML = jobs.slice().reverse().map((j) => {
       const pct = j.total ? Math.round((j.bytes / j.total) * 100) : (j.status === 'done' ? 100 : 0);
       const st = { queued: 'In attesa', running: `${pct}% · ${fmtSize(j.bytes)} / ${fmtSize(j.total)}`, done: `Completato · ${fmtSize(j.total)}`, failed: 'Errore', cancelled: 'Annullato' }[j.status];
-      const src = j.direction === 'upload' ? j.local : j.remote;
-      const dst = j.direction === 'upload' ? `${j.siteName}:${j.remote}` : j.local;
+      const sync = j.direction.startsWith('sync');
+      const src = sync ? `Sincronizza ${baseName(j.direction === 'sync-up' ? j.local : j.remote)}` : j.direction === 'upload' ? baseName(j.local) : baseName(j.remote);
+      const dst = (j.direction === 'upload' || j.direction === 'sync-up') ? `${j.siteName}:${j.remote}` : j.local;
       return `<div class="job ${j.status}" data-j="${j.id}" title="${esc(j.error || '')}">
-        <span class="jic">${icon(j.direction === 'upload' ? 'upload' : 'download')}</span>
-        <div class="what"><div>${esc(baseName(src))}${j.totalFiles > 1 ? ` <span class="muted">· ${j.files}/${j.totalFiles} file</span>` : ''}</div>
+        <span class="jic">${icon(j.direction.startsWith('sync') ? 'sync' : j.direction === 'upload' ? 'upload' : 'download')}</span>
+        <div class="what"><div>${esc(src)}${j.totalFiles > 1 ? ` <span class="muted">· ${j.files}/${j.totalFiles} file</span>` : ''}</div>
           <div class="small">${j.status === 'failed' ? esc(j.error) : '→ ' + esc(dst)}</div></div>
         <div class="bar"><i style="width:${pct}%"></i></div>
         <div class="st">${st}</div>
@@ -659,7 +820,7 @@ function renderBottom() {
 
 $('#tabs').addEventListener('click', async (e) => {
   const t = e.target.closest('[data-t]')?.dataset.t;
-  if (t) return switchTab(t);
+  if (t) return switchPanel(t);
   if (e.target.closest('[data-b="clear"]')) {
     await Go.ClearFinishedJobs();
     for (const [k, j] of S.jobs) if (!['queued', 'running'].includes(j.status)) S.jobs.delete(k);
@@ -683,9 +844,11 @@ EventsOn('job', (j) => {
   const prev = S.jobs.get(j.id);
   S.jobs.set(j.id, j);
   renderBottom();
-  if (j.status === 'done' && prev?.status !== 'done' && j.direction === 'upload' && S.site?.id === j.siteId && Date.now() - lastRefresh > 500) {
-    lastRefresh = Date.now();
-    navigate(S.cwd);
+  if (j.status === 'done' && prev?.status !== 'done' && (j.direction === 'upload' || j.direction === 'sync-up')) {
+    for (const t of S.tabs) {
+      if (t.site?.id !== j.siteId) continue;
+      if (t === S.cur && Date.now() - lastRefresh > 500) { lastRefresh = Date.now(); navigateTab(t, t.cwd); } else t.stale = true;
+    }
   }
   if (j.status === 'failed' && prev?.status !== 'failed') toast(`Trasferimento fallito: ${j.error}`, true);
 });
@@ -761,7 +924,7 @@ function passwordDialog(site, reason) {
     <input class="plain" type="password" id="pw" placeholder="Password">
     <label style="display:flex;gap:6px;margin-top:10px;align-items:center"><input type="checkbox" id="rem" checked> Salva nel Portachiavi</label>`, [
     { label: 'Annulla' },
-    { label: 'Connetti', cls: 'primary', fn: (o) => { openSite(site.id, $('#pw', o).value, $('#rem', o).checked); } },
+    { label: 'Connetti', cls: 'primary', fn: (o) => { openSite(site.id, $('#pw', o).value, $('#rem', o).checked, true); } },
   ]);
 }
 
@@ -780,7 +943,7 @@ function certDialog(site, c) {
     </div>
     <p style="margin-top:12px">Succede spesso sugli hosting condivisi (il certificato è del server, non del dominio). Se ti fidi, Ponte ricorderà questo certificato per il sito e ti avviserà se cambia.</p>`, [
     { label: 'Annulla' },
-    { label: 'Accetta e connetti', cls: 'primary', fn: async () => { await Go.TrustCert(site.id, c.fingerprint); openSite(site.id); } },
+    { label: 'Accetta e connetti', cls: 'primary', fn: async () => { await Go.TrustCert(site.id, c.fingerprint); openSite(site.id, '', false, true); } },
   ]);
 }
 
@@ -825,7 +988,7 @@ async function editSiteDialog(site) {
       <span></span><div class="hint">Sola lettura e Vieta eliminazioni valgono anche per la CLI usata da Claude.</div>
       <label>Note</label><textarea id="f_notes" rows="2">${esc(s.notes)}</textarea>
     </div>`, [
-    ...(isNew ? [] : [{ label: 'Elimina', cls: 'danger left', fn: () => confirmDialog(`Eliminare “${s.name}”?`, 'Verrà rimossa anche la password dal Portachiavi.', 'Elimina', async () => { await Go.DeleteSite(s.id); if (S.site?.id === s.id) { S.site = null; renderFiles(); renderToolbar(); } loadStore(); }) }]),
+    ...(isNew ? [] : [{ label: 'Elimina', cls: 'danger left', fn: () => confirmDialog(`Eliminare “${s.name}”?`, 'Verrà rimossa anche la password dal Portachiavi.', 'Elimina', async () => { await Go.DeleteSite(s.id); const t = tabFor(s.id); if (t) closeTab(t); loadStore(); }) }]),
     { label: 'Annulla' },
     { label: 'Salva', cls: 'primary', fn: (o) => save(o, false) },
     { label: 'Salva e connetti', cls: 'primary', fn: (o) => save(o, true) },
@@ -855,7 +1018,7 @@ async function editSiteDialog(site) {
     const saved = await Go.SaveSite(out, $('#f_pw', o).value);
     if (out.folder) { S.open.add(out.folder.split('/')[0]); localStorage.setItem('openFolders', JSON.stringify([...S.open])); }
     await loadStore();
-    if (connect || S.site?.id === saved.id) openSite(saved.id);
+    if (connect || tabFor(saved.id)) openSite(saved.id, '', false, true);
   }
 }
 
@@ -869,10 +1032,12 @@ async function settingsDialog() {
       <label>Trasferimenti</label><select id="s_workers">${[1, 2, 3, 4, 5, 6, 8].map((n) => `<option ${n === s.workers ? 'selected' : ''}>${n}</option>`).join('')}</select>
       <span></span><div class="hint">Numero di trasferimenti in parallelo (effettivo al riavvio).</div>
       <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_hidden" ${s.showHidden ? 'checked' : ''}> Mostra file nascosti</label>
+      <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_atomic" ${s.atomicUploads ? 'checked' : ''}> Caricamento sicuro</label>
+      <span></span><div class="hint">Carica in un file temporaneo e lo rinomina solo a fine trasferimento: il sito non vede mai file a metà. Su FTP i file già esistenti vengono sovrascritti direttamente per non perdere i loro permessi.</div>
     </div>`, [
     { label: 'Annulla' },
     { label: 'Salva', cls: 'primary', fn: async (o) => {
-      const n = { editorApp: $('#s_editor', o).value.trim(), downloadDir: $('#s_dl', o).value.trim(), workers: parseInt($('#s_workers', o).value), showHidden: $('#s_hidden', o).checked };
+      const n = { editorApp: $('#s_editor', o).value.trim(), downloadDir: $('#s_dl', o).value.trim(), workers: parseInt($('#s_workers', o).value), showHidden: $('#s_hidden', o).checked, atomicUploads: $('#s_atomic', o).checked };
       await Go.SaveSettings(n);
       S.settings = n;
       renderFiles();
@@ -889,5 +1054,5 @@ async function settingsDialog() {
   for (const j of await Go.Jobs()) S.jobs.set(j.id, j);
   for (const e of await Go.EditSessions()) S.edits.set(e.id, e);
   await loadStore();
-  renderToolbar(); renderFiles(); renderBottom();
+  renderTabs(); renderToolbar(); renderFiles(); renderBottom();
 })();

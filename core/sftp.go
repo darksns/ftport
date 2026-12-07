@@ -200,6 +200,19 @@ func (c *sftpClient) Rename(a, b string) error {
 	}
 	return nil
 }
+func (c *sftpClient) Replace(tmp, target string) error {
+	if err := c.c.PosixRename(tmp, target); err == nil {
+		return nil
+	}
+	if err := c.c.Rename(tmp, target); err == nil {
+		return nil
+	}
+	c.c.Remove(target)
+	return c.c.Rename(tmp, target)
+}
+
+func (c *sftpClient) SetModTime(p string, t time.Time) error { return c.c.Chtimes(p, t, t) }
+
 func (c *sftpClient) Chmod(p string, m uint32) error { return c.c.Chmod(p, os.FileMode(m)) }
 func (c *sftpClient) Close() error {
 	c.c.Close()

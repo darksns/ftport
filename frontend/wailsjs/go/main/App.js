@@ -26,6 +26,10 @@ export function Connect(arg1, arg2, arg3) {
   return window['go']['main']['App']['Connect'](arg1, arg2, arg3);
 }
 
+export function DefaultExcludes() {
+  return window['go']['main']['App']['DefaultExcludes']();
+}
+
 export function Delete(arg1, arg2) {
   return window['go']['main']['App']['Delete'](arg1, arg2);
 }
@@ -42,12 +46,12 @@ export function Disconnect(arg1) {
   return window['go']['main']['App']['Disconnect'](arg1);
 }
 
-export function Download(arg1, arg2, arg3) {
-  return window['go']['main']['App']['Download'](arg1, arg2, arg3);
+export function Download(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['Download'](arg1, arg2, arg3, arg4);
 }
 
-export function DownloadTo(arg1, arg2) {
-  return window['go']['main']['App']['DownloadTo'](arg1, arg2);
+export function DownloadConflicts(arg1, arg2) {
+  return window['go']['main']['App']['DownloadConflicts'](arg1, arg2);
 }
 
 export function DuplicateSite(arg1) {
@@ -110,6 +114,10 @@ export function PickKeyFile() {
   return window['go']['main']['App']['PickKeyFile']();
 }
 
+export function PickUpload(arg1) {
+  return window['go']['main']['App']['PickUpload'](arg1);
+}
+
 export function Rename(arg1, arg2, arg3) {
   return window['go']['main']['App']['Rename'](arg1, arg2, arg3);
 }
@@ -134,14 +142,22 @@ export function SaveSite(arg1, arg2) {
   return window['go']['main']['App']['SaveSite'](arg1, arg2);
 }
 
+export function SyncPlan(arg1) {
+  return window['go']['main']['App']['SyncPlan'](arg1);
+}
+
+export function SyncStart(arg1) {
+  return window['go']['main']['App']['SyncStart'](arg1);
+}
+
 export function TrustCert(arg1, arg2) {
   return window['go']['main']['App']['TrustCert'](arg1, arg2);
 }
 
-export function Upload(arg1, arg2, arg3) {
-  return window['go']['main']['App']['Upload'](arg1, arg2, arg3);
+export function Upload(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['Upload'](arg1, arg2, arg3, arg4);
 }
 
-export function UploadPick(arg1, arg2, arg3) {
-  return window['go']['main']['App']['UploadPick'](arg1, arg2, arg3);
+export function UploadConflicts(arg1, arg2, arg3) {
+  return window['go']['main']['App']['UploadConflicts'](arg1, arg2, arg3);
 }

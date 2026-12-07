@@ -217,7 +217,11 @@ func (e *Editor) upload(local string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		var n int64
-		return c.Store(remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}})
+		var existing *Entry
+		if e, err := c.Stat(remote); err == nil {
+			existing = &e
+		}
+		return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}}, LoadSettings().AtomicUploads, existing)
 	}()
 
 	e.mu.Lock()

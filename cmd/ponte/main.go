@@ -46,6 +46,12 @@ Files (relative paths are resolved against the site's remote path or home):
   ponte write <site> <path>             (raw bytes from stdin)
   ponte get   <site> <remote> [local]   (files or folders)
   ponte put   <site> <local> [remote]   (files or folders)
+        get/put options: --if-changed (only missing or different files)
+                         --skip-existing (never overwrite)
+  ponte sync  <site> <local-dir> <remote-dir> --up|--down [--delete] [--dry-run]
+              [--exclude "pat1,pat2"]   (default excludes: .git node_modules .DS_Store …)
+              --up makes the server like the local folder, --down the opposite.
+              Always run with --dry-run first and show the plan to the user.
   ponte mkdir <site> <path>
   ponte mv    <site> <from> <to>
   ponte rm    <site> <path> [--recursive]
@@ -57,7 +63,7 @@ type args struct {
 	flags map[string]string
 }
 
-var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true}
+var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "if-changed": true, "skip-existing": true, "up": true, "down": true, "delete": true, "no-atomic": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true}
 
 func parse(in []string) args {
 	a := args{flags: map[string]string{}}
@@ -151,6 +157,17 @@ func connect(ref string) (*core.Site, core.Client) {
 		fail(fmt.Errorf("connecting to %s: %w", s.FullPath(), err))
 	}
 	return s, c
+}
+
+func opts(a args) core.Opts {
+	o := core.Opts{Policy: core.PolicyOverwrite, Atomic: core.LoadSettings().AtomicUploads && !a.has("no-atomic")}
+	if a.has("if-changed") {
+		o.Policy = core.PolicyChanged
+	}
+	if a.has("skip-existing") {
+		o.Policy = core.PolicySkip
+	}
+	return o
 }
 
 func readSecret() string {
@@ -347,7 +364,11 @@ func main() {
 		s, c := connect(a.pos[0])
 		defer c.Close()
 		p := core.ResolvePath(c, s, a.pos[1])
-		if err := c.Store(p, os.Stdin); err != nil {
+		var existing *core.Entry
+		if e, err := c.Stat(p); err == nil {
+			existing = &e
+		}
+		if err := core.StoreFile(c, p, os.Stdin, opts(a).Atomic, existing); err != nil {
 			fail(err)
 		}
 		out(map[string]interface{}{"path": p})
@@ -363,7 +384,7 @@ func main() {
 		local, _ = filepath.Abs(local)
 		var bytes int64
 		var files int
-		err := core.Download(ctx, c, remote, local, func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
+		err := core.Download(ctx, c, remote, local, opts(a), func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
 		if err != nil {
 			fail(err)
 		}
@@ -380,11 +401,54 @@ func main() {
 		remote := core.ResolvePath(c, s, r)
 		var bytes int64
 		var files int
-		err := core.Upload(ctx, c, local, remote, func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
+		err := core.Upload(ctx, c, local, remote, opts(a), func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
 		if err != nil {
 			fail(err)
 		}
 		out(map[string]interface{}{"local": local, "remote": remote, "bytes": bytes, "files": files})
+	case "sync":
+		need(a, 3, "sync <site> <local-dir> <remote-dir> --up|--down [--delete] [--dry-run]")
+		dir := ""
+		if a.has("up") {
+			dir = "up"
+		}
+		if a.has("down") {
+			dir = "down"
+		}
+		if dir == "" {
+			fail(fmt.Errorf("pass --up (local → server) or --down (server → local)"))
+		}
+		if dir == "up" && a.has("delete") {
+			if st := findSite(a.pos[0]); st.NoDelete || st.ReadOnly {
+				fail(fmt.Errorf("--delete is not allowed: the site forbids deletions"))
+			}
+		}
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		local, _ := filepath.Abs(a.pos[1])
+		remote := core.ResolvePath(c, s, a.pos[2])
+		var ex []string
+		if v := a.flags["exclude"]; v != "" {
+			for _, p := range strings.Split(v, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					ex = append(ex, p)
+				}
+			}
+		}
+		items, err := core.PlanSync(c, local, remote, dir, a.has("delete"), ex)
+		if err != nil {
+			fail(err)
+		}
+		sum := core.Summarize(items)
+		if a.has("dry-run") {
+			out(map[string]interface{}{"dryRun": true, "local": local, "remote": remote, "direction": dir, "plan": sum})
+			return
+		}
+		if err := core.Run(ctx, c, items, opts(a), nil); err != nil {
+			fail(err)
+		}
+		sum.Items = nil
+		out(map[string]interface{}{"local": local, "remote": remote, "direction": dir, "done": sum})
 	case "mkdir":
 		need(a, 2, "mkdir <site> <path>")
 		s, c := connect(a.pos[0])

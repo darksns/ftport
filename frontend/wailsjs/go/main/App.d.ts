@@ -15,6 +15,8 @@ export function CloseEdit(arg1:string):Promise<void>;
 
 export function Connect(arg1:string,arg2:string,arg3:boolean):Promise<string>;
 
+export function DefaultExcludes():Promise<Array<string>>;
+
 export function Delete(arg1:string,arg2:Array<string>):Promise<void>;
 
 export function DeleteFolder(arg1:string):Promise<void>;
@@ -23,9 +25,9 @@ export function DeleteSite(arg1:string):Promise<void>;
 
 export function Disconnect(arg1:string):Promise<void>;
 
-export function Download(arg1:string,arg2:Array<string>,arg3:string):Promise<void>;
+export function Download(arg1:string,arg2:Array<string>,arg3:string,arg4:string):Promise<void>;
 
-export function DownloadTo(arg1:string,arg2:Array<string>):Promise<void>;
+export function DownloadConflicts(arg1:Array<string>,arg2:string):Promise<Array<string>>;
 
 export function DuplicateSite(arg1:string):Promise<core.Site>;
 
@@ -57,6 +59,8 @@ export function PickDir():Promise<string>;
 
 export function PickKeyFile():Promise<string>;
 
+export function PickUpload(arg1:boolean):Promise<Array<string>>;
+
 export function Rename(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function RenameFolder(arg1:string,arg2:string):Promise<void>;
@@ -69,8 +73,12 @@ export function SaveSettings(arg1:core.Settings):Promise<void>;
 
 export function SaveSite(arg1:core.Site,arg2:string):Promise<core.Site>;
 
+export function SyncPlan(arg1:main.SyncRequest):Promise<core.SyncSummary>;
+
+export function SyncStart(arg1:main.SyncRequest):Promise<void>;
+
 export function TrustCert(arg1:string,arg2:string):Promise<void>;
 
-export function Upload(arg1:string,arg2:Array<string>,arg3:string):Promise<void>;
+export function Upload(arg1:string,arg2:Array<string>,arg3:string,arg4:string):Promise<void>;
 
-export function UploadPick(arg1:string,arg2:string,arg3:boolean):Promise<void>;
+export function UploadConflicts(arg1:string,arg2:Array<string>,arg3:string):Promise<Array<string>>;
