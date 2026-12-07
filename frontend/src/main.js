@@ -1,6 +1,7 @@
 import './style.css';
 import * as Go from '../wailsjs/go/main/App';
 import { EventsOn, OnFileDrop } from '../wailsjs/runtime/runtime';
+import { icon, fileIconName } from './icons';
 
 // ---------------------------------------------------------------- state
 const S = {
@@ -44,16 +45,6 @@ function fmtDate(s) {
 }
 const protoLabel = (p) => ({ ftp: 'FTP', ftps: 'FTPS', 'ftps-implicit': 'FTPS-I', sftp: 'SFTP' }[p] || p);
 
-function fileIcon(e) {
-  if (e.isDir) return '📁';
-  const ext = e.name.split('.').pop().toLowerCase();
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'ico'].includes(ext)) return '🖼️';
-  if (['zip', 'gz', 'tar', 'rar', '7z', 'tgz'].includes(ext)) return '🗜️';
-  if (['php', 'js', 'ts', 'css', 'scss', 'html', 'twig', 'json', 'xml', 'yml', 'yaml', 'py', 'sh', 'sql'].includes(ext)) return '📝';
-  if (['pdf'].includes(ext)) return '📕';
-  if (['mp4', 'mov', 'webm', 'mp3', 'wav'].includes(ext)) return '🎞️';
-  return '📄';
-}
 
 // ---------------------------------------------------------------- toasts
 function toast(msg, err = false) {
@@ -75,10 +66,10 @@ document.querySelector('#app').innerHTML = `
     <div class="side-search"><input id="search" placeholder="Cerca siti…" spellcheck="false"></div>
     <div class="tree" id="tree"></div>
     <div class="side-foot">
-      <button class="btn" id="bNewSite" title="Nuovo sito">＋ Sito</button>
-      <button class="btn" id="bNewFolder" title="Nuova cartella">＋ Cartella</button>
-      <button class="btn icon" id="bImport" title="Importa">⇩</button>
-      <button class="btn icon" id="bSettings" title="Impostazioni">⚙︎</button>
+      <button class="btn" id="bNewSite" title="Nuovo sito">${icon('plus')}<span>Sito</span></button>
+      <button class="btn" id="bNewFolder" title="Nuova cartella">${icon('folderPlus')}<span>Cartella</span></button>
+      <button class="btn icon" id="bImport" title="Importa">${icon('import')}</button>
+      <button class="btn icon" id="bSettings" title="Impostazioni">${icon('settings')}</button>
     </div>
     <div class="resizer" id="sideRes"></div>
   </aside>
@@ -135,7 +126,7 @@ function renderTree() {
       for (const f of fs) {
         const open = S.open.has(f.path);
         html += `<div class="tree-row folder" data-folder="${esc(f.path)}" style="padding-left:${6 + depth * 14}px">
-          <span class="caret ${open ? 'open' : ''}">▶</span><span class="ico">${open ? '📂' : '📁'}</span>
+          <span class="caret ${open ? 'open' : ''}">${icon('chevron')}</span><span class="ico folder-ic">${icon(open ? 'folderOpen' : 'folder')}</span>
           <span class="label">${esc(f.name)}</span><span class="tree-count">${countSites(f)}</span></div>`;
         if (open) walk(f, depth + 1);
       }
@@ -152,7 +143,7 @@ function renderTree() {
 function siteRow(s, depth, showFolder = false) {
   const active = S.site?.id === s.id;
   return `<div class="tree-row site ${active ? 'active' : ''}" draggable="true" data-site="${esc(s.id)}" style="padding-left:${20 + depth * 14}px" title="${esc((s.user ? s.user + '@' : '') + s.host)}">
-    <span class="ico">🌐</span><span class="label">${esc(showFolder ? s.path : s.name)}</span>
+    <span class="ico">${icon('server')}</span><span class="label">${esc(showFolder ? s.path : s.name)}</span>
     ${S.connected.has(s.id) ? '<span class="dot"></span>' : ''}<span class="proto">${protoLabel(s.protocol)}</span></div>`;
 }
 
@@ -352,7 +343,7 @@ function renderTop() {
   if (s) {
     if (s.readOnly) st += '<span class="badge ro">sola lettura</span> ';
     else if (s.noDelete) st += '<span class="badge ro">no eliminazioni</span> ';
-    st += S.connected.has(s.id) ? '<span class="badge ok">● connesso</span>' : '<span class="badge">non connesso</span>';
+    st += S.connected.has(s.id) ? '<span class="badge ok"><i class="live"></i>connesso</span>' : '<span class="badge">non connesso</span>';
   }
   $('#status').innerHTML = st;
 }
@@ -371,16 +362,16 @@ function renderToolbar() {
     crumbs = `<span class="c" data-path="/">/</span>` + parts.map((p) => { acc += '/' + p; return `<span class="sep">›</span><span class="c" data-path="${esc(acc)}">${esc(p)}</span>`; }).join('');
   }
   tb.innerHTML = `
-    <button class="btn icon" data-a="up" title="Cartella superiore (⌘↑)" ${S.cwd === '/' ? 'disabled' : ''}>↑</button>
-    <button class="btn icon" data-a="home" title="Cartella iniziale">⌂</button>
-    <button class="btn icon" data-a="refresh" title="Aggiorna (⌘R)">↻</button>
+    <button class="btn icon" data-a="up" title="Cartella superiore (⌘↑)" ${S.cwd === '/' ? 'disabled' : ''}>${icon('up')}</button>
+    <button class="btn icon" data-a="home" title="Cartella iniziale">${icon('home')}</button>
+    <button class="btn icon" data-a="refresh" title="Aggiorna (⌘R)">${icon('refresh')}</button>
     <div class="crumbs" id="crumbs" title="Doppio clic per scrivere il percorso">${crumbs}</div>
-    <button class="btn" data-a="upload" title="Carica file">⇧ Carica</button>
-    <button class="btn" data-a="download" title="Scarica nella cartella predefinita" ${S.sel.size ? '' : 'disabled'}>⇩ Scarica</button>
-    <button class="btn" data-a="edit" title="Modifica con l'editor (si ricarica al salvataggio)" ${one && !one.isDir ? '' : 'disabled'}>✎ Modifica</button>
+    <button class="btn" data-a="upload" title="Carica file">${icon('upload')}<span>Carica</span></button>
+    <button class="btn" data-a="download" title="Scarica nella cartella predefinita" ${S.sel.size ? '' : 'disabled'}>${icon('download')}<span>Scarica</span></button>
+    <button class="btn" data-a="edit" title="Modifica con l'editor (si ricarica al salvataggio)" ${one && !one.isDir ? '' : 'disabled'}>${icon('edit')}<span>Modifica</span></button>
     <span class="sep-v"></span>
-    <button class="btn icon" data-a="mkdir" title="Nuova cartella">＋📁</button>
-    <button class="btn icon danger" data-a="delete" title="Elimina (⌫)" ${S.sel.size ? '' : 'disabled'}>🗑</button>`;
+    <button class="btn icon" data-a="mkdir" title="Nuova cartella">${icon('folderPlus')}</button>
+    <button class="btn icon danger" data-a="delete" title="Elimina (⌫)" ${S.sel.size ? '' : 'disabled'}>${icon('trash')}</button>`;
   const pi = $('#pathInput');
   if (pi) {
     pi.focus(); pi.select();
@@ -486,17 +477,17 @@ function renderFiles(error) {
     el.innerHTML = `<div class="empty"><h2>Connessione non riuscita</h2>${esc(error)}<div class="btns"><button class="btn primary" data-e="retry">Riprova</button><button class="btn" data-e="editsite">Modifica sito</button></div></div>`;
     return;
   }
-  const arrow = (k) => (S.sort.key === k ? (S.sort.dir > 0 ? ' ▲' : ' ▼') : '');
+  const arrow = (k) => (S.sort.key === k ? icon(S.sort.dir > 0 ? 'chevronUp' : 'chevronDown', 'sort') : '');
   const rows = sorted().map((e) => `
     <tr class="row ${S.sel.has(e.path) ? 'sel' : ''}" data-p="${esc(e.path)}">
-      <td><div class="name"><span class="fi">${fileIcon(e)}</span><span>${esc(e.name)}</span>${e.isLink ? '<span class="muted">↪</span>' : ''}</div></td>
+      <td><div class="name"><span class="fi ${e.isDir ? 'folder-ic' : ''}">${icon(fileIconName(e))}</span><span class="fname">${esc(e.name)}</span>${e.isLink ? `<span class="muted" title="Collegamento">${icon('link', 'sm')}</span>` : ''}</div></td>
       <td class="num muted">${e.isDir ? '—' : fmtSize(e.size)}</td>
       <td class="muted">${fmtDate(e.modTime)}</td>
       <td class="muted" style="font-family:var(--mono);font-size:11.5px">${esc(e.mode || '')}</td>
     </tr>`).join('');
   el.innerHTML = `<table class="list"><colgroup><col><col style="width:90px"><col style="width:140px"><col style="width:100px"></colgroup>
     <thead><tr><th class="sortable" data-k="name">Nome${arrow('name')}</th><th class="sortable num" data-k="size">Dimensione${arrow('size')}</th><th class="sortable" data-k="modTime">Modificato${arrow('modTime')}</th><th>Permessi</th></tr></thead>
-    <tbody>${S.cwd !== '/' ? `<tr class="row up" data-up="1" title="Cartella superiore"><td><div class="name"><span class="fi">↩︎</span><span>..</span></div></td><td class="num muted">—</td><td></td><td></td></tr>` : ''}${rows}</tbody></table>
+    <tbody>${S.cwd !== '/' ? `<tr class="row up" data-up="1" title="Cartella superiore"><td><div class="name"><span class="fi">${icon('parent')}</span><span class="fname">..</span></div></td><td class="num muted">—</td><td></td><td></td></tr>` : ''}${rows}</tbody></table>
     ${!S.entries.length && !S.loading ? '<div class="empty">Cartella vuota · trascina qui i file dal Finder per caricarli</div>' : ''}
     ${S.loading ? '<div class="loading">Caricamento…</div>' : ''}`;
 }
@@ -640,15 +631,15 @@ function renderBottom() {
       const src = j.direction === 'upload' ? j.local : j.remote;
       const dst = j.direction === 'upload' ? `${j.siteName}:${j.remote}` : j.local;
       return `<div class="job ${j.status}" data-j="${j.id}" title="${esc(j.error || '')}">
-        <span>${j.direction === 'upload' ? '⇧' : '⇩'}</span>
+        <span class="jic">${icon(j.direction === 'upload' ? 'upload' : 'download')}</span>
         <div class="what"><div>${esc(baseName(src))}${j.totalFiles > 1 ? ` <span class="muted">· ${j.files}/${j.totalFiles} file</span>` : ''}</div>
           <div class="small">${j.status === 'failed' ? esc(j.error) : '→ ' + esc(dst)}</div></div>
         <div class="bar"><i style="width:${pct}%"></i></div>
         <div class="st">${st}</div>
         <div class="acts">
-          ${['queued', 'running'].includes(j.status) ? '<button class="btn ghost icon" data-b="cancel" title="Annulla">✕</button>' : ''}
-          ${['failed', 'cancelled'].includes(j.status) ? '<button class="btn ghost icon" data-b="retry" title="Riprova">↻</button>' : ''}
-          ${j.status === 'done' && j.direction === 'download' ? '<button class="btn ghost icon" data-b="reveal" title="Mostra nel Finder">🔍</button>' : ''}
+          ${['queued', 'running'].includes(j.status) ? `<button class="btn ghost icon" data-b="cancel" title="Annulla">${icon('close')}</button>` : ''}
+          ${['failed', 'cancelled'].includes(j.status) ? `<button class="btn ghost icon" data-b="retry" title="Riprova">${icon('refresh')}</button>` : ''}
+          ${j.status === 'done' && j.direction === 'download' ? `<button class="btn ghost icon" data-b="reveal" title="Mostra nel Finder">${icon('search')}</button>` : ''}
         </div></div>`;
     }).join('');
   } else {
@@ -656,11 +647,11 @@ function renderBottom() {
     p.innerHTML = edits.map((s) => {
       const st = s.state === 'uploading' ? 'Caricamento…' : s.state === 'error' ? 'Errore: ' + esc(s.error) : s.uploads ? `Caricato ${s.uploads}× · ultimo ${new Date(s.lastUpload).toLocaleTimeString('it-IT')}` : 'In attesa di salvataggi';
       return `<div class="job ${s.state === 'error' ? 'failed' : ''}" data-ed="${s.id}">
-        <span>✎</span>
+        <span class="jic">${icon('edit')}</span>
         <div class="what"><div>${esc(baseName(s.remote))}</div><div class="small">${esc(s.siteName)}:${esc(s.remote)}</div></div>
         <div></div>
         <div class="st" style="grid-column: span 1">${st}</div>
-        <div class="acts"><button class="btn ghost icon" data-b="reopen" title="Riapri">↗</button><button class="btn ghost icon" data-b="stop" title="Smetti di sincronizzare">✕</button></div>
+        <div class="acts"><button class="btn ghost icon" data-b="reopen" title="Riapri">${icon('external')}</button><button class="btn ghost icon" data-b="stop" title="Smetti di sincronizzare">${icon('close')}</button></div>
       </div>`;
     }).join('');
   }
@@ -702,7 +693,7 @@ EventsOn('edit', (s) => {
   const prev = S.edits.get(s.id);
   S.edits.set(s.id, s);
   renderBottom();
-  if (s.uploads > (prev?.uploads || 0)) toast(`↑ ${baseName(s.remote)} caricato`);
+  if (s.uploads > (prev?.uploads || 0)) toast(`${baseName(s.remote)} caricato sul server`);
   if (s.state === 'error' && prev?.state !== 'error') toast(`Errore caricando ${baseName(s.remote)}: ${s.error}`, true);
 });
 

@@ -165,3 +165,32 @@ table.list td.num, table.list th.num { text-align: right; }
 .toasts { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; z-index: 70; pointer-events: none; }
 .toast { background: rgba(30,30,32,.92); color: #fff; padding: 7px 14px; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.25); animation: pop .15s; max-width: 70vw; }
 .toast.err { background: var(--danger); }
+
+/* ---------- icons ---------- */
+:root { --folder: #3d8bf2; --folder-fill: rgba(61, 139, 242, 0.16); --ic: #7a7a82; }
+@media (prefers-color-scheme: dark) { :root { --folder: #5aa0ff; --folder-fill: rgba(90, 160, 255, 0.18); --ic: #9a9aa2; } }
+.ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
+.ic.sm { width: 13px; height: 13px; }
+.ic.sort { width: 11px; height: 11px; margin-left: 3px; stroke-width: 2.2; vertical-align: -1px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+.btn.icon { padding: 4px 6px; }
+.btn .ic { color: var(--ic); }
+.btn.primary .ic, .btn:hover:not(:disabled) .ic { color: currentColor; }
+.btn.danger .ic { color: var(--danger); }
+.side-foot .btn.icon { flex: 0 0 auto; }
+.tree-row .caret { width: 14px; display: inline-flex; justify-content: center; font-size: 0; }
+.tree-row .caret .ic { width: 11px; height: 11px; stroke-width: 2.2; }
+.tree-row .ico { width: 16px; display: inline-flex; color: var(--ic); }
+.folder-ic { color: var(--folder) !important; }
+.folder-ic .ic { fill: var(--folder-fill); }
+.tree-row.active .ico, .tree-row.active .caret, .tree-row.active .folder-ic { color: #fff !important; }
+.tree-row.active .folder-ic .ic { fill: rgba(255,255,255,.2); }
+.fi { display: inline-flex; width: 16px; color: var(--ic); }
+table.list tr.row.sel .fi, table.list tr.row.sel .muted { color: #fff !important; }
+table.list tr.row.sel .folder-ic .ic { fill: rgba(255,255,255,.2); }
+table.list tr.row.up .fname { color: var(--muted); }
+.jic { display: inline-flex; color: var(--ic); }
+.job.done .jic { color: var(--ok); }
+.job.failed .jic { color: var(--danger); }
+.badge { display: inline-flex; align-items: center; gap: 5px; }
+.badge .live { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
