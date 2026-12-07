@@ -26,6 +26,10 @@ export function Connect(arg1, arg2, arg3) {
   return window['go']['main']['App']['Connect'](arg1, arg2, arg3);
 }
 
+export function DefaultBackupDir(arg1) {
+  return window['go']['main']['App']['DefaultBackupDir'](arg1);
+}
+
 export function DefaultExcludes() {
   return window['go']['main']['App']['DefaultExcludes']();
 }
@@ -110,6 +114,10 @@ export function PickDir() {
   return window['go']['main']['App']['PickDir']();
 }
 
+export function PickDirFrom(arg1) {
+  return window['go']['main']['App']['PickDirFrom'](arg1);
+}
+
 export function PickKeyFile() {
   return window['go']['main']['App']['PickKeyFile']();
 }
@@ -140,6 +148,10 @@ export function SaveSettings(arg1) {
 
 export function SaveSite(arg1, arg2) {
   return window['go']['main']['App']['SaveSite'](arg1, arg2);
+}
+
+export function SetBackupFolder(arg1, arg2) {
+  return window['go']['main']['App']['SetBackupFolder'](arg1, arg2);
 }
 
 export function SyncPlan(arg1) {

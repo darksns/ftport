@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,7 +27,8 @@ type EditSession struct {
 	Opened     time.Time `json:"opened"`
 	LastUpload time.Time `json:"lastUpload,omitempty"`
 	Uploads    int       `json:"uploads"`
-	State      string    `json:"state"` // watching | uploading | error
+	State      string    `json:"state"`          // watching | uploading | error
+	Keep       bool      `json:"keep,omitempty"` // local copy lives in the site's local folder and is not deleted on close
 	Error      string    `json:"error,omitempty"`
 
 	hash  [32]byte
@@ -57,6 +60,24 @@ func editCacheDir() string {
 	return filepath.Join(os.Getenv("HOME"), "Library", "Caches", "FTPort", "edit")
 }
 
+// editLocalPath says where the local copy of remote goes. With a local folder
+// set on the site the copy mirrors the remote tree there (relative to the
+// site's remote path) and is kept; otherwise it goes to the cache.
+func editLocalPath(site *Site, remote string) (string, bool) {
+	cache := filepath.Join(editCacheDir(), site.ID, filepath.FromSlash(remote))
+	if site.LocalPath == "" {
+		return cache, false
+	}
+	r := path.Clean("/" + remote)
+	if base := path.Clean("/" + site.RemotePath); base != "/" {
+		if r == base || !strings.HasPrefix(r, base+"/") {
+			return cache, false // outside the mapped tree
+		}
+		r = strings.TrimPrefix(r, base)
+	}
+	return filepath.Join(site.LocalPath, filepath.FromSlash(strings.TrimPrefix(r, "/"))), true
+}
+
 func (e *Editor) connect(siteID string) (*Site, Client, error) {
 	st, err := LoadStore()
 	if err != nil {
@@ -81,8 +102,12 @@ func (e *Editor) Open(siteID, remote string) (EditSession, error) {
 		return EditSession{}, err
 	}
 	defer c.Close()
-	local := filepath.Join(editCacheDir(), site.ID, filepath.FromSlash(remote))
-	if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+	local, keep := editLocalPath(site, remote)
+	dirMode, fileMode := os.FileMode(0o700), os.FileMode(0o600)
+	if keep {
+		dirMode, fileMode = 0o755, 0o644
+	}
+	if err := os.MkdirAll(filepath.Dir(local), dirMode); err != nil {
 		return EditSession{}, err
 	}
 	var buf bytes.Buffer
@@ -93,7 +118,7 @@ func (e *Editor) Open(siteID, remote string) (EditSession, error) {
 	e.mu.Lock()
 	s, exists := e.sessions[local]
 	if !exists {
-		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Opened: time.Now()}
+		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Keep: keep, Opened: time.Now()}
 		e.sessions[local] = s
 	}
 	s.hash = sha256.Sum256(buf.Bytes())
@@ -108,7 +133,7 @@ func (e *Editor) Open(siteID, remote string) (EditSession, error) {
 	snap := *s
 	e.mu.Unlock()
 
-	if err := os.WriteFile(local, buf.Bytes(), 0o600); err != nil {
+	if err := os.WriteFile(local, buf.Bytes(), fileMode); err != nil {
 		return EditSession{}, err
 	}
 	if e.Launch != nil {
@@ -140,7 +165,8 @@ func (e *Editor) Sessions() []EditSession {
 	return out
 }
 
-// Close stops watching a session and deletes its local copy.
+// Close stops watching a session and deletes its local copy, unless it
+// lives in the site's local folder.
 func (e *Editor) Close(id string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -152,7 +178,9 @@ func (e *Editor) Close(id string) {
 				e.watcher.Remove(dir)
 				delete(e.dirs, dir)
 			}
-			os.Remove(k)
+			if !s.Keep {
+				os.Remove(k)
+			}
 			delete(e.sessions, k)
 		}
 	}

@@ -310,6 +310,7 @@ async function openSite(id, password = '', remember = false, force = false) {
     S.connected.add(id);
     await navigateTab(t, S.history[id] || t.root, true);
     if (password && remember) loadStore();
+    if (!site.localPath && !site.backupAsked) backupDialog(site);
   } catch (e) {
     t.loading = false;
     const raw = rawErr(e);
@@ -322,6 +323,27 @@ async function openSite(id, password = '', remember = false, force = false) {
     else if (needsPassword(e)) passwordDialog(site, raw.includes(':') ? errMsg(e) : '');
   }
   renderTabs(); renderTree(); renderTop();
+}
+
+// backupDialog is shown the first time a site connects: it suggests a local
+// folder where files opened for editing are kept as a backup. Optional.
+async function backupDialog(site) {
+  site.backupAsked = true;
+  await Go.SetBackupFolder(site.id, '');
+  const def = await Go.DefaultBackupDir(site.id);
+  dialog('Copia locale dei file modificati', `
+    <p>Vuoi tenere in locale una copia dei file che modifichi su <b>${esc(site.name)}</b>? Ogni file aperto in modifica verrà salvato in questa cartella, con lo stesso percorso che ha sul server, e resterà anche dopo la chiusura.</p>
+    <div class="row2"><input class="plain" id="bk_dir" value="${esc(def)}" spellcheck="false" style="flex:1"><button class="btn" id="bk_pick">Scegli…</button></div>
+    <div class="hint">Puoi cambiarla in qualsiasi momento da Modifica sito → Cartella locale.</div>`, [
+    { label: 'Non ora' },
+    { label: 'Usa questa cartella', cls: 'primary', fn: async (o) => {
+      const d = $('#bk_dir', o).value.trim();
+      if (!d) return true;
+      await Go.SetBackupFolder(site.id, d);
+      await loadStore();
+      toast('Cartella locale impostata');
+    } },
+  ], (o) => { $('#bk_pick', o).onclick = async () => { const d = await Go.PickDirFrom($('#bk_dir', o).value.trim()); if (d) $('#bk_dir', o).value = d; }; });
 }
 
 function closeTab(t) {
@@ -812,7 +834,7 @@ function renderBottom() {
         <div class="what"><div>${esc(baseName(s.remote))}</div><div class="small">${esc(s.siteName)}:${esc(s.remote)}</div></div>
         <div></div>
         <div class="st" style="grid-column: span 1">${st}</div>
-        <div class="acts"><button class="btn ghost icon" data-b="reopen" title="Riapri">${icon('external')}</button><button class="btn ghost icon" data-b="stop" title="Smetti di sincronizzare">${icon('close')}</button></div>
+        <div class="acts"><button class="btn ghost icon" data-b="edreveal" title="Mostra nel Finder">${icon('folderOpen')}</button><button class="btn ghost icon" data-b="reopen" title="Riapri">${icon('external')}</button><button class="btn ghost icon" data-b="stop" title="Smetti di sincronizzare">${icon('close')}</button></div>
       </div>`;
     }).join('');
   }
@@ -835,6 +857,7 @@ $('#panel').addEventListener('click', async (e) => {
   if (b === 'cancel') Go.CancelJob(j.id);
   if (b === 'retry') Go.RetryJob(j.id);
   if (b === 'reveal') Go.RevealLocal(j.local + '/' + baseName(j.remote));
+  if (b === 'edreveal') Go.RevealLocal(ed.local).catch((err) => toast(errMsg(err), true));
   if (b === 'reopen') Go.Edit(ed.siteId, ed.remote).catch((err) => toast(errMsg(err), true));
   if (b === 'stop') { await Go.CloseEdit(ed.id); S.edits.delete(ed.id); renderBottom(); }
 });
@@ -977,7 +1000,8 @@ async function editSiteDialog(site) {
       <label class="keyrow">Chiave privata</label><div class="row2 keyrow"><input type="text" id="f_keyFile" value="${esc(s.keyFile)}" style="flex:1" placeholder="~/.ssh/id_ed25519"><button class="btn" id="pickKey">Scegli…</button></div>
       <h4>Percorsi</h4>
       <label>Cartella remota</label><input type="text" id="f_remotePath" value="${esc(s.remotePath)}" placeholder="es. /public_html" spellcheck="false">
-      <label>Cartella locale</label><input type="text" id="f_localPath" value="${esc(s.localPath)}" spellcheck="false">
+      <label>Cartella locale</label><div class="row2"><input type="text" id="f_localPath" value="${esc(s.localPath)}" spellcheck="false" style="flex:1"><button class="btn" type="button" id="f_pickLocal">Scegli…</button></div>
+      <span></span><div class="hint">Se impostata, i file che apri in modifica vengono salvati qui (con lo stesso percorso che hanno sotto la cartella remota) e restano anche dopo la chiusura.</div>
       <h4>Sicurezza</h4>
       <span></span><div class="checks">
         <label><input type="checkbox" id="f_readOnly" ${s.readOnly ? 'checked' : ''}> Sola lettura</label>
@@ -1003,6 +1027,11 @@ async function editSiteDialog(site) {
     $('#f_pw', o).disabled = auth === 'anonymous' || auth === 'agent' || auth === 'ask';
   };
   $('#f_protocol', o).onchange = sync; $('#f_auth', o).onchange = sync; sync();
+  $('#f_pickLocal', o).onclick = async () => {
+    const cur = $('#f_localPath', o).value.trim();
+    const d = await Go.PickDirFrom(cur || (s.id ? await Go.DefaultBackupDir(s.id) : ''));
+    if (d) $('#f_localPath', o).value = d;
+  };
   $('#pickKey', o).onclick = async () => { const f = await Go.PickKeyFile(); if (f) $('#f_keyFile', o).value = f; };
   setTimeout(() => $(isNew ? '#f_name' : '#f_host', o).focus());
 

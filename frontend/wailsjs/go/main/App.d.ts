@@ -15,6 +15,8 @@ export function CloseEdit(arg1:string):Promise<void>;
 
 export function Connect(arg1:string,arg2:string,arg3:boolean):Promise<string>;
 
+export function DefaultBackupDir(arg1:string):Promise<string>;
+
 export function DefaultExcludes():Promise<Array<string>>;
 
 export function Delete(arg1:string,arg2:Array<string>):Promise<void>;
@@ -57,6 +59,8 @@ export function PickApp():Promise<string>;
 
 export function PickDir():Promise<string>;
 
+export function PickDirFrom(arg1:string):Promise<string>;
+
 export function PickKeyFile():Promise<string>;
 
 export function PickUpload(arg1:boolean):Promise<Array<string>>;
@@ -72,6 +76,8 @@ export function RevealLocal(arg1:string):Promise<void>;
 export function SaveSettings(arg1:core.Settings):Promise<void>;
 
 export function SaveSite(arg1:core.Site,arg2:string):Promise<core.Site>;
+
+export function SetBackupFolder(arg1:string,arg2:string):Promise<void>;
 
 export function SyncPlan(arg1:main.SyncRequest):Promise<core.SyncSummary>;
 

@@ -12,6 +12,7 @@ export namespace core {
 	    lastUpload?: any;
 	    uploads: number;
 	    state: string;
+	    keep?: boolean;
 	    error?: string;
 	
 	    static createFrom(source: any = {}) {
@@ -29,6 +30,7 @@ export namespace core {
 	        this.lastUpload = this.convertValues(source["lastUpload"], null);
 	        this.uploads = source["uploads"];
 	        this.state = source["state"];
+	        this.keep = source["keep"];
 	        this.error = source["error"];
 	    }
 	
@@ -242,6 +244,7 @@ export namespace core {
 	    trustedCert?: string;
 	    disableEPSV?: boolean;
 	    importedFrom?: string;
+	    backupAsked?: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Site(source);
@@ -267,6 +270,7 @@ export namespace core {
 	        this.trustedCert = source["trustedCert"];
 	        this.disableEPSV = source["disableEPSV"];
 	        this.importedFrom = source["importedFrom"];
+	        this.backupAsked = source["backupAsked"];
 	    }
 	}
 	export class SyncSummary {
@@ -331,6 +335,7 @@ export namespace main {
 	    trustedCert?: string;
 	    disableEPSV?: boolean;
 	    importedFrom?: string;
+	    backupAsked?: boolean;
 	    path: string;
 	    hasPassword: boolean;
 	
@@ -358,6 +363,7 @@ export namespace main {
 	        this.trustedCert = source["trustedCert"];
 	        this.disableEPSV = source["disableEPSV"];
 	        this.importedFrom = source["importedFrom"];
+	        this.backupAsked = source["backupAsked"];
 	        this.path = source["path"];
 	        this.hasPassword = source["hasPassword"];
 	    }

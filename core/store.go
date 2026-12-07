@@ -54,6 +54,7 @@ type Site struct {
 	TrustedCert  string   `json:"trustedCert,omitempty"` // sha256 of an accepted certificate
 	DisableEPSV  bool     `json:"disableEPSV,omitempty"`
 	ImportedFrom string   `json:"importedFrom,omitempty"`
+	BackupAsked  bool     `json:"backupAsked,omitempty"` // the first-connect backup folder prompt was shown
 }
 
 // FullPath is "Folder/Name", the human handle of a site.

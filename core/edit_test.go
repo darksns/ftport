@@ -8,6 +8,30 @@ import (
 	"time"
 )
 
+func TestEditLocalPath(t *testing.T) {
+	cache := func(r string) string { return filepath.Join(editCacheDir(), "x", filepath.FromSlash(r)) }
+	cases := []struct {
+		site   Site
+		remote string
+		want   string
+		keep   bool
+	}{
+		{Site{ID: "x"}, "/www/a.php", cache("/www/a.php"), false},
+		{Site{ID: "x", LocalPath: "/L"}, "/www/a.php", "/L/www/a.php", true},
+		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/www/wp/a.php", "/L/wp/a.php", true},
+		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www/"}, "/www/a.php", "/L/a.php", true},
+		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/other/a.php", cache("/other/a.php"), false},
+		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/wwwx/a.php", cache("/wwwx/a.php"), false},
+		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/www/../etc/a", cache("/www/../etc/a"), false},
+	}
+	for _, c := range cases {
+		got, keep := editLocalPath(&c.site, c.remote)
+		if got != c.want || keep != c.keep {
+			t.Errorf("%+v %q = %q,%v want %q,%v", c.site, c.remote, got, keep, c.want, c.keep)
+		}
+	}
+}
+
 // Needs the test SFTP server: FTPORT_TEST_SITE=<site ref> FTPORT_TEST_FILE=<remote path>
 func TestEditUploadsOnSave(t *testing.T) {
 	site, file := os.Getenv("FTPORT_TEST_SITE"), os.Getenv("FTPORT_TEST_FILE")

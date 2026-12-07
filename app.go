@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -558,8 +559,54 @@ func (a *App) PickApp() string {
 	return f
 }
 
+// DefaultBackupDir suggests ~/FTPort-backup/<folder>/<site> as the site's local folder.
+func (a *App) DefaultBackupDir(id string) string {
+	s, err := a.site(id)
+	if err != nil {
+		return ""
+	}
+	parts := []string{os.Getenv("HOME"), "FTPort-backup"}
+	for _, p := range strings.Split(s.FullPath(), "/") {
+		if p = strings.TrimSpace(strings.ReplaceAll(p, ":", "-")); p != "" && p != "." && p != ".." {
+			parts = append(parts, p)
+		}
+	}
+	return filepath.Join(parts...)
+}
+
+// SetBackupFolder records that the first-connect prompt was answered and,
+// if dir is not empty, sets it as the site's local folder.
+func (a *App) SetBackupFolder(id, dir string) error {
+	return core.Update(func(st *core.Store) error {
+		x, err := st.Find(id)
+		if err != nil {
+			return err
+		}
+		x.BackupAsked = true
+		if dir = strings.TrimSpace(dir); dir != "" {
+			if strings.HasPrefix(dir, "~/") {
+				dir = filepath.Join(os.Getenv("HOME"), dir[2:])
+			}
+			x.LocalPath = dir
+		}
+		return nil
+	})
+}
+
 func (a *App) PickDir() string {
 	d, _ := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{CanCreateDirectories: true})
+	return d
+}
+
+// PickDirFrom opens the folder picker at start, or at its nearest existing parent.
+func (a *App) PickDirFrom(start string) string {
+	for start != "" && start != "/" {
+		if fi, err := os.Stat(start); err == nil && fi.IsDir() {
+			break
+		}
+		start = filepath.Dir(start)
+	}
+	d, _ := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Cartella locale", DefaultDirectory: start, CanCreateDirectories: true})
 	return d
 }
 
