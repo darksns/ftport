@@ -46,6 +46,13 @@ func tlsConfig(s *Site) *tls.Config {
 	return &tls.Config{
 		ServerName:         s.Host,
 		InsecureSkipVerify: true, // verification is done below
+		// TLS 1.3 breaks uploads on several FTP servers (Pure-FTPd among
+		// them): the server sends a session ticket on the data connection,
+		// the uploading client never reads it, and closing the socket with
+		// unread data sends a reset → "451 Error during read from data
+		// connection". TLS 1.2 avoids it.
+		MaxVersion:         tls.VersionTLS12,
+		ClientSessionCache: tls.NewLRUClientSessionCache(32),
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if s.InsecureTLS || len(raw) == 0 {
 				return nil
