@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/textproto"
 	"os"
 	"os/exec"
 	"path"
@@ -25,10 +27,19 @@ type App struct {
 	mu       sync.Mutex
 	conns    map[string]core.Client // browsing connections, one per site
 	sessPass map[string]string      // passwords entered without "remember"
+	previews map[string][]string    // sync request → deletions shown in its preview
 }
 
 func NewApp() *App {
-	return &App{conns: map[string]core.Client{}, sessPass: map[string]string{}}
+	return &App{conns: map[string]core.Client{}, sessPass: map[string]string{}, previews: map[string][]string{}}
+}
+
+// forgetSessionPassword drops a password typed without "remember": once a
+// password is saved in the Keychain, an old session one must not win over it.
+func (a *App) forgetSessionPassword(id string) {
+	a.mu.Lock()
+	delete(a.sessPass, id)
+	a.mu.Unlock()
 }
 
 func (a *App) sessionPassword(id string) string {
@@ -118,6 +129,7 @@ func (a *App) SaveSite(s core.Site, password string) (core.Site, error) {
 		if err := core.SetPassword(saved.ID, password); err != nil {
 			return saved, err
 		}
+		a.forgetSessionPassword(saved.ID)
 	}
 	a.dropConn(saved.ID)
 	return saved, nil
@@ -125,6 +137,7 @@ func (a *App) SaveSite(s core.Site, password string) (core.Site, error) {
 
 func (a *App) DeleteSite(id string) error {
 	a.dropConn(id)
+	a.forgetSessionPassword(id)
 	return core.Update(func(st *core.Store) error {
 		st.Delete(id)
 		return nil
@@ -212,7 +225,7 @@ func (a *App) Import(source string, pick bool) (core.ImportResult, error) {
 	if err != nil {
 		return core.ImportResult{}, err
 	}
-	return core.ApplyImport(source, items, skipped)
+	return core.ApplyImport(source, items, skipped, nil)
 }
 
 // ---------- browsing ----------
@@ -288,7 +301,7 @@ func isPermanent(err error) bool {
 		return true
 	}
 	m := strings.ToLower(err.Error())
-	for _, k := range []string{"no such file", "not found", "permission denied", "550", "553", "exists", "esiste già", "LOCAL_DIFFERS"} {
+	for _, k := range []string{"no such file", "not found", "permission denied", "550", "553", "exists", "esiste già", "local_differs"} {
 		if strings.Contains(m, k) {
 			return true
 		}
@@ -304,7 +317,8 @@ func friendly(err error) error {
 		return errors.New("NEED_PASSWORD")
 	}
 	m := err.Error()
-	if strings.Contains(m, "530") || strings.Contains(m, "unable to authenticate") {
+	var te *textproto.Error // FTP reply: only the code counts, "530" may be in a file name
+	if errors.As(err, &te) && te.Code == 530 || strings.Contains(m, "ssh: unable to authenticate") {
 		return fmt.Errorf("NEED_PASSWORD: credenziali rifiutate (%s)", m)
 	}
 	return err
@@ -318,6 +332,7 @@ func (a *App) Connect(id, password string, remember bool) (string, error) {
 			if err := core.SetPassword(id, password); err != nil {
 				return "", err
 			}
+			a.forgetSessionPassword(id)
 		} else {
 			a.mu.Lock()
 			a.sessPass[id] = password
@@ -527,6 +542,11 @@ func (a *App) checkSync(r SyncRequest) error {
 	return nil
 }
 
+func (r SyncRequest) key() string {
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
 func (a *App) SyncPlan(r SyncRequest) (core.SyncSummary, error) {
 	if err := a.checkSync(r); err != nil {
 		return core.SyncSummary{}, err
@@ -537,9 +557,16 @@ func (a *App) SyncPlan(r SyncRequest) (core.SyncSummary, error) {
 		items, err = core.PlanSync(c, r.Local, r.Remote, r.Direction, r.Delete, r.Exclude)
 		return err
 	})
+	if err == nil {
+		a.mu.Lock()
+		a.previews[r.key()] = core.DeleteKeys(items)
+		a.mu.Unlock()
+	}
 	return core.Summarize(items), err
 }
 
+// SyncStart queues a sync the user previewed with SyncPlan. With deletions it
+// deletes only what the preview showed.
 func (a *App) SyncStart(r SyncRequest) error {
 	if err := a.checkSync(r); err != nil {
 		return err
@@ -548,16 +575,25 @@ func (a *App) SyncStart(r SyncRequest) error {
 	if err != nil {
 		return err
 	}
-	if s.LocalPath != r.Local {
+	a.mu.Lock()
+	approved, previewed := a.previews[r.key()]
+	a.mu.Unlock()
+	if r.Delete && !previewed {
+		return errors.New("guarda prima l'anteprima: con le eliminazioni la sincronizzazione parte solo dopo")
+	}
+	// The local folder mirrors the site's remote path (copies of edited files
+	// go there too): remember the chosen folder only if the site has none and
+	// this sync is of that very remote path.
+	if s.LocalPath == "" && s.RemotePath != "" && path.Clean(r.Remote) == path.Clean("/"+s.RemotePath) {
 		core.Update(func(st *core.Store) error {
-			if x, err := st.Find(s.ID); err == nil {
+			if x, err := st.Find(s.ID); err == nil && x.LocalPath == "" {
 				x.LocalPath = r.Local
 			}
 			return nil
 		})
 	}
 	a.queue.AddJob(&core.Job{SiteID: s.ID, SiteName: s.FullPath(), Direction: "sync-" + r.Direction,
-		Local: r.Local, Remote: r.Remote, Delete: r.Delete, Exclude: r.Exclude, Policy: core.PolicyChanged})
+		Local: r.Local, Remote: r.Remote, Delete: r.Delete, Exclude: r.Exclude, Policy: core.PolicyChanged, Approved: approved})
 	return nil
 }
 
@@ -588,10 +624,13 @@ func (a *App) EditSessions() []core.EditSession {
 	return a.editor.Sessions()
 }
 
-func (a *App) CloseEdit(id string) {
-	if a.editor != nil {
-		a.editor.Close(id)
+// CloseEdit stops an edit session. It returns the path of the local copy
+// when it was kept because it holds changes the server does not have.
+func (a *App) CloseEdit(id string) string {
+	if a.editor == nil {
+		return ""
 	}
+	return a.editor.Close(id)
 }
 
 // ---------- settings ----------

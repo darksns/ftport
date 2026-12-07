@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -48,14 +49,17 @@ Files (relative paths are resolved against the site's remote path or home):
   ftport put   <site> <local> [remote]   (files or folders)
         get/put options: --if-changed (only missing or different files)
                          --skip-existing (never overwrite)
-  ftport sync  <site> <local-dir> <remote-dir> --up|--down [--delete] [--dry-run]
+  ftport sync  <site> <local-dir> <remote-dir> --up|--down [--delete [--yes]] [--dry-run]
               [--exclude "pat1,pat2"]   (default excludes: .git node_modules .DS_Store …)
               --up makes the server like the local folder, --down the opposite.
               Always run with --dry-run first and show the plan to the user.
+              --delete needs --yes to run for real; local files go to the Trash.
   ftport mkdir <site> <path>
   ftport mv    <site> <from> <to> [--force]   (fails if <to> exists, unless --force)
-  ftport rm    <site> <path> [--recursive]
+  ftport rm    <site> <path> [--recursive]   (a symlink is removed, never followed)
   ftport chmod <site> <mode> <path>      (e.g. 644; FTP needs SITE CHMOD on the server)
+
+Unknown options are an error.
 `
 
 type args struct {
@@ -63,7 +67,7 @@ type args struct {
 	flags map[string]string
 }
 
-var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "if-changed": true, "skip-existing": true, "up": true, "down": true, "delete": true, "no-atomic": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true, "force": true}
+var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "if-changed": true, "skip-existing": true, "up": true, "down": true, "delete": true, "yes": true, "no-atomic": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true, "force": true}
 
 func parse(in []string) args {
 	a := args{flags: map[string]string{}}
@@ -88,6 +92,30 @@ func parse(in []string) args {
 		a.pos = append(a.pos, s)
 	}
 	return a
+}
+
+// unknownFlags lists the options in a that the command does not take.
+func unknownFlags(a args, allowed ...string) []string {
+	ok := map[string]bool{"help": true, "h": true}
+	for _, k := range allowed {
+		ok[k] = true
+	}
+	var bad []string
+	for k := range a.flags {
+		if !ok[k] {
+			bad = append(bad, k)
+		}
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+// only stops on an option the command does not take: a typo such as
+// --dryrun must not run the real thing.
+func only(a args, allowed ...string) {
+	if bad := unknownFlags(a, allowed...); len(bad) > 0 {
+		fail(fmt.Errorf("unknown option --%s (run `ftport help`)", bad[0]))
+	}
 }
 
 func (a args) has(k ...string) bool {
@@ -274,6 +302,7 @@ func main() {
 	case "folders":
 		folders(a)
 	case "import":
+		only(a, "file", "folder", "dry-run")
 		need(a, 1, "import filezilla|transmit")
 		var items []core.Imported
 		var skipped []string
@@ -310,12 +339,16 @@ func main() {
 			out(map[string]interface{}{"dryRun": true, "sites": len(items), "withPassword": withPw, "folders": folders, "skipped": skipped})
 			return
 		}
-		res, err := core.ApplyImport(a.pos[0], items, skipped)
+		// re-importing must not loosen a site more than `sites set` may
+		res, err := core.ApplyImport(a.pos[0], items, skipped, func(old, updated core.Site) error {
+			return cliMayChange(old, updated, core.HasPassword(old.ID))
+		})
 		if err != nil {
 			fail(err)
 		}
 		out(map[string]interface{}{"result": res})
 	case "test":
+		only(a)
 		need(a, 1, "test <site>")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -326,6 +359,7 @@ func main() {
 		}
 		out(map[string]interface{}{"site": s.FullPath(), "home": c.Home(), "root": root})
 	case "ls":
+		only(a, "recursive", "r", "depth")
 		need(a, 1, "ls <site> [path]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -368,6 +402,7 @@ func main() {
 		}
 		out(map[string]interface{}{"path": dir, "entries": all})
 	case "stat":
+		only(a)
 		need(a, 2, "stat <site> <path>")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -377,6 +412,7 @@ func main() {
 		}
 		out(map[string]interface{}{"entry": e})
 	case "cat":
+		only(a)
 		need(a, 2, "cat <site> <path>")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -384,6 +420,7 @@ func main() {
 			fail(err)
 		}
 	case "write":
+		only(a, "no-atomic")
 		need(a, 2, "write <site> <path>")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -397,6 +434,7 @@ func main() {
 		}
 		out(map[string]interface{}{"path": p})
 	case "get":
+		only(a, "if-changed", "skip-existing", "no-atomic")
 		need(a, 2, "get <site> <remote> [local]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -414,6 +452,7 @@ func main() {
 		}
 		out(map[string]interface{}{"remote": remote, "local": local, "bytes": bytes, "files": files})
 	case "put":
+		only(a, "if-changed", "skip-existing", "no-atomic")
 		need(a, 2, "put <site> <local> [remote]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -431,7 +470,8 @@ func main() {
 		}
 		out(map[string]interface{}{"local": local, "remote": remote, "bytes": bytes, "files": files})
 	case "sync":
-		need(a, 3, "sync <site> <local-dir> <remote-dir> --up|--down [--delete] [--dry-run]")
+		only(a, "up", "down", "delete", "yes", "dry-run", "exclude", "no-atomic")
+		need(a, 3, "sync <site> <local-dir> <remote-dir> --up|--down [--delete [--yes]] [--dry-run]")
 		dir := ""
 		if a.has("up") {
 			dir = "up"
@@ -439,8 +479,11 @@ func main() {
 		if a.has("down") {
 			dir = "down"
 		}
-		if dir == "" {
+		if dir == "" || a.has("up") && a.has("down") {
 			fail(fmt.Errorf("pass --up (local → server) or --down (server → local)"))
+		}
+		if a.has("delete") && !a.has("dry-run") && !a.has("yes") {
+			fail(fmt.Errorf("--delete removes files: run with --dry-run first, show the plan to the user, then repeat with --yes"))
 		}
 		if dir == "up" && a.has("delete") {
 			if st := findSite(a.pos[0]); st.NoDelete || st.ReadOnly {
@@ -474,6 +517,7 @@ func main() {
 		sum.Items = nil
 		out(map[string]interface{}{"local": local, "remote": remote, "direction": dir, "done": sum})
 	case "mkdir":
+		only(a)
 		need(a, 2, "mkdir <site> <path>")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -483,6 +527,7 @@ func main() {
 		}
 		out(map[string]interface{}{"path": p})
 	case "mv":
+		only(a, "force")
 		need(a, 3, "mv <site> <from> <to> [--force]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -501,6 +546,7 @@ func main() {
 		}
 		out(map[string]interface{}{"from": from, "to": to})
 	case "rm":
+		only(a, "recursive", "r")
 		need(a, 2, "rm <site> <path> [--recursive]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -508,11 +554,11 @@ func main() {
 		if p == "/" || p == core.ResolvePath(c, s, "") {
 			fail(fmt.Errorf("refusing to delete the site root %s", p))
 		}
-		e, err := c.Stat(p)
+		e, err := core.Lstat(c, p)
 		if err != nil {
 			fail(err)
 		}
-		if e.IsDir && !a.has("recursive", "r") {
+		if e.IsDir && !e.IsLink && !a.has("recursive", "r") {
 			fail(fmt.Errorf("%s is a directory: pass --recursive", p))
 		}
 		if err := core.RemoveAll(c, p); err != nil {
@@ -520,6 +566,7 @@ func main() {
 		}
 		out(map[string]interface{}{"removed": p})
 	case "chmod":
+		only(a)
 		need(a, 3, "chmod <site> <mode> <path>")
 		s, c := connect(a.pos[0])
 		defer c.Close()
@@ -541,6 +588,7 @@ func sites(a args) {
 	need(a, 1, "sites list|show|add|set|set-password|rm")
 	switch a.pos[0] {
 	case "list", "ls":
+		only(a, "folder")
 		st, err := core.LoadStore()
 		if err != nil {
 			fail(err)
@@ -557,6 +605,7 @@ func sites(a args) {
 		}
 		out(map[string]interface{}{"folders": st.Folders, "sites": list})
 	case "show":
+		only(a, "with-notes")
 		need(a, 2, "sites show <site>")
 		v := view(*findSite(a.pos[1]), true)
 		if !a.has("with-notes") {
@@ -564,6 +613,7 @@ func sites(a args) {
 		}
 		out(map[string]interface{}{"site": v})
 	case "add":
+		only(a, "name", "host", "protocol", "port", "user", "folder", "remote-path", "local-path", "auth", "key-file", "password-stdin")
 		s := core.Site{
 			Name: a.flags["name"], Host: a.flags["host"], User: a.flags["user"],
 			Folder: a.flags["folder"], RemotePath: a.flags["remote-path"], LocalPath: a.flags["local-path"],
@@ -599,6 +649,7 @@ func sites(a args) {
 		}
 		out(map[string]interface{}{"site": view(saved, true)})
 	case "set":
+		only(a)
 		need(a, 3, "sites set <site> key=value...")
 		var saved core.Site
 		err := core.Update(func(st *core.Store) error {
@@ -631,6 +682,7 @@ func sites(a args) {
 		}
 		out(map[string]interface{}{"site": view(saved, true)})
 	case "set-password":
+		only(a)
 		need(a, 2, "sites set-password <site>")
 		s := findSite(a.pos[1])
 		if err := core.SetPassword(s.ID, readSecret()); err != nil {
@@ -638,6 +690,7 @@ func sites(a args) {
 		}
 		out(map[string]interface{}{"site": s.FullPath()})
 	case "rm":
+		only(a)
 		need(a, 2, "sites rm <site>")
 		var name string
 		err := core.Update(func(st *core.Store) error {
@@ -662,6 +715,7 @@ func sites(a args) {
 }
 
 func folders(a args) {
+	only(a)
 	need(a, 1, "folders list|add|mv|rm")
 	var err error
 	switch a.pos[0] {

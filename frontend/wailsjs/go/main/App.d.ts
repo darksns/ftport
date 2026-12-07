@@ -11,7 +11,7 @@ export function Chmod(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function ClearFinishedJobs():Promise<void>;
 
-export function CloseEdit(arg1:string):Promise<void>;
+export function CloseEdit(arg1:string):Promise<string>;
 
 export function Connect(arg1:string,arg2:string,arg3:boolean):Promise<string>;
 

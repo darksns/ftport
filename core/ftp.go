@@ -176,10 +176,27 @@ func (c *ftpClient) List(dir string) ([]Entry, error) {
 		if e.Name == "." || e.Name == ".." {
 			continue
 		}
-		out = append(out, toEntry(dir, e))
+		en := toEntry(dir, e)
+		if en.IsLink && c.linkIsDir(en.Path) {
+			en.IsDir = true // as SFTP lists it: a folder you can open, still a link
+		}
+		out = append(out, en)
 	}
 	sortEntries(out)
 	return out, nil
+}
+
+// linkIsDir reports whether a symlink listed by LIST points to a folder: it
+// does if we can change into it. Without this a link such as www ->
+// public_html looks like a file that cannot be downloaded or opened.
+// Callers hold c.mu.
+func (c *ftpClient) linkIsDir(p string) bool {
+	cur, err := c.conn.CurrentDir()
+	if err != nil || c.conn.ChangeDir(p) != nil {
+		return false
+	}
+	c.conn.ChangeDir(cur)
+	return true
 }
 
 func (c *ftpClient) Stat(p string) (Entry, error) {
@@ -198,6 +215,10 @@ func (c *ftpClient) Stat(p string) (Entry, error) {
 	// Fallback for servers without MLST: list the parent.
 	items, lerr := c.List(path.Dir(p))
 	if lerr != nil {
+		var te *textproto.Error
+		if errors.As(lerr, &te) && te.Code == ftp.StatusFileUnavailable {
+			return Entry{}, fmt.Errorf("%s: %w", p, ErrNotFound) // the parent is missing too
+		}
 		return Entry{}, lerr
 	}
 	for _, it := range items {
@@ -252,14 +273,12 @@ func (c *ftpClient) Rename(a, b string) error {
 func (c *ftpClient) Replace(tmp, target string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.conn.Rename(tmp, target); err != nil {
-		// some servers refuse to rename over an existing file
-		if derr := c.conn.Delete(target); derr != nil {
-			return err
-		}
-		return c.conn.Rename(tmp, target)
+	err := c.conn.Rename(tmp, target)
+	if err == nil {
+		return nil
 	}
-	return nil
+	// some servers refuse to rename over an existing file
+	return replaceAside(c.conn.Rename, c.conn.Delete, tmp, target, err)
 }
 
 func (c *ftpClient) SetModTime(p string, t time.Time) error {

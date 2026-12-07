@@ -276,6 +276,26 @@ func (c *sftpClient) List(dir string) ([]Entry, error) {
 	return out, nil
 }
 
+// Lstat describes p without following it if it is a symlink; a link to a
+// folder has IsDir set, as in List.
+func (c *sftpClient) Lstat(p string) (Entry, error) {
+	fi, err := c.c.Lstat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Entry{}, fmt.Errorf("%s: %w", p, ErrNotFound)
+		}
+		return Entry{}, err
+	}
+	e := fiToEntry(path.Dir(p), fi)
+	e.Path = path.Clean(p)
+	if e.IsLink {
+		if st, err := c.c.Stat(p); err == nil && st.IsDir() {
+			e.IsDir = true
+		}
+	}
+	return e, nil
+}
+
 func (c *sftpClient) Stat(p string) (Entry, error) {
 	fi, err := c.c.Stat(p)
 	if err != nil {
@@ -324,11 +344,11 @@ func (c *sftpClient) Replace(tmp, target string) error {
 	if err := c.c.PosixRename(tmp, target); err == nil {
 		return nil
 	}
-	if err := c.c.Rename(tmp, target); err == nil {
+	err := c.c.Rename(tmp, target)
+	if err == nil {
 		return nil
 	}
-	c.c.Remove(target)
-	return c.c.Rename(tmp, target)
+	return replaceAside(c.c.Rename, c.c.Remove, tmp, target, err)
 }
 
 func (c *sftpClient) SetModTime(p string, t time.Time) error { return c.c.Chtimes(p, t, t) }

@@ -32,3 +32,19 @@ func TestCLIMayNotLoosenProtection(t *testing.T) {
 		}
 	}
 }
+
+// A mistyped option is an error, never ignored: `--dryrun` must not run a
+// real sync with deletions.
+func TestUnknownOptions(t *testing.T) {
+	a := parse([]string{"site", "./proj", "/public_html", "--down", "--delete", "--dryrun"})
+	if bad := unknownFlags(a, "up", "down", "delete", "yes", "dry-run", "exclude", "no-atomic"); len(bad) != 1 || bad[0] != "dryrun" {
+		t.Fatalf("unknown = %v", bad)
+	}
+	a = parse([]string{"site", "./proj", "/public_html", "--down", "--delete", "--dry-run", "--exclude", "a,b"})
+	if bad := unknownFlags(a, "up", "down", "delete", "yes", "dry-run", "exclude", "no-atomic"); len(bad) != 0 {
+		t.Fatalf("valid options refused: %v", bad)
+	}
+	if bad := unknownFlags(parse([]string{"x", "-h"})); len(bad) != 0 {
+		t.Fatalf("help refused: %v", bad)
+	}
+}

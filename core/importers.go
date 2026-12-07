@@ -127,7 +127,9 @@ func fzToSite(s fzServer, folder string) (Imported, bool) {
 		site.Name = s.Host
 	}
 	switch s.Protocol {
-	case 0, 6:
+	case 0: // "use explicit FTP over TLS if available", FileZilla's default
+		site.Protocol = ProtoFTPS // never fall back to sending the password in clear
+	case 6: // "only use plain FTP (insecure)"
 		site.Protocol = ProtoFTP
 	case 1:
 		site.Protocol = ProtoSFTP
@@ -311,11 +313,16 @@ func ParseTransmit(file string, prefix string) ([]Imported, []string, error) {
 }
 
 // ApplyImport merges imported sites into the store; re-importing updates
-// existing entries instead of duplicating them.
-func ApplyImport(source string, items []Imported, skipped []string) (ImportResult, error) {
+// existing entries instead of duplicating them. check, when set, may refuse
+// the update of an existing site (the CLI applies its own limits with it);
+// refused sites are listed as skipped. A site that now points to another
+// host loses its saved password unless the import brings a new one: the old
+// password belongs to the old server.
+func ApplyImport(source string, items []Imported, skipped []string, check func(old, updated Site) error) (ImportResult, error) {
 	res := ImportResult{Source: source, Skipped: skipped}
 	type pw struct{ id, pass string }
 	var pws []pw
+	var drop []string
 	err := Update(func(st *Store) error {
 		byKey := map[string]*Site{}
 		for i := range st.Sites {
@@ -330,6 +337,15 @@ func ApplyImport(source string, items []Imported, skipped []string) (ImportResul
 				// keep local permission choices
 				s.ReadOnly, s.NoDelete, s.InsecureTLS = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS
 				s.TrustedCert, s.TrustedHostKey, s.BackupAsked = ex.TrustedCert, ex.TrustedHostKey, ex.BackupAsked
+				if check != nil {
+					if err := check(*ex, s); err != nil {
+						res.Skipped = append(res.Skipped, s.FullPath()+": "+err.Error())
+						continue
+					}
+				}
+				if !strings.EqualFold(ex.Host, s.Host) && im.Password == "" {
+					drop = append(drop, ex.ID)
+				}
 				res.Updated++
 			} else {
 				res.Added++
@@ -344,11 +360,14 @@ func ApplyImport(source string, items []Imported, skipped []string) (ImportResul
 	if err != nil {
 		return res, err
 	}
+	for _, id := range drop {
+		DeletePassword(id)
+	}
 	for _, p := range pws {
 		if err := SetPassword(p.id, p.pass); err == nil {
 			res.WithPassword++
 		}
 	}
-	res.MissingSecret = len(items) - res.WithPassword
+	res.MissingSecret = res.Added + res.Updated - res.WithPassword
 	return res, nil
 }

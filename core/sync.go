@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -75,10 +76,16 @@ func walkLocal(root string, ex []string) (tree, error) {
 	return t, err
 }
 
+// walkRemote reads the remote tree. It reports exists=false only when the
+// server says root is not there: any other error (a dropped connection, no
+// permission) stops the plan, because an empty tree would mean "delete
+// everything" for a sync down with deletions.
 func walkRemote(c Client, root string, ex []string) (tree, bool, error) {
 	t := tree{files: map[string]Entry{}, dirs: map[string]bool{}}
-	if e, err := c.Stat(root); err != nil {
+	if e, err := c.Stat(root); errors.Is(err, ErrNotFound) {
 		return t, false, nil // does not exist yet
+	} else if err != nil {
+		return t, false, err
 	} else if !e.IsDir {
 		return t, true, fmt.Errorf("%s is not a folder", root)
 	}
@@ -125,6 +132,11 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 	rt, rexists, err := walkRemote(c, remote, ex)
 	if err != nil {
 		return nil, err
+	}
+	if direction == "down" && !rexists {
+		// nothing to copy, and with deletions a typo in the remote path
+		// would empty the local folder
+		return nil, missingRemote{remote}
 	}
 	var items []Item
 	sorted := func(m map[string]bool) []string {
@@ -212,6 +224,40 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		}
 	}
 	return items, nil
+}
+
+// missingRemote is the error of a sync down from a folder that is not there.
+type missingRemote struct{ dir string }
+
+func (e missingRemote) Error() string { return "la cartella remota " + e.dir + " non esiste" }
+func (e missingRemote) Unwrap() error { return ErrNotFound }
+
+// DeleteKeys lists the deletions of a plan, one key per item.
+func DeleteKeys(items []Item) []string {
+	out := []string{}
+	for _, it := range items {
+		if it.Action == "delete-remote" || it.Action == "delete-local" {
+			out = append(out, it.Action+" "+it.Rel)
+		}
+	}
+	return out
+}
+
+// UnapprovedDeletes returns the deletions in items that are not among
+// approved, the ones the user saw in the preview. A sync is planned again
+// when it starts, and must not delete anything the user did not see.
+func UnapprovedDeletes(items []Item, approved []string) []string {
+	ok := map[string]bool{}
+	for _, k := range approved {
+		ok[k] = true
+	}
+	var out []string
+	for _, k := range DeleteKeys(items) {
+		if !ok[k] {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 func parentRel(rel string) string {

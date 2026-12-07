@@ -603,12 +603,25 @@ async function queueDownload(site, remotes, dir) {
 }
 
 // ---------------------------------------------------------------- sync
+// localFor maps a remote folder to the site's local folder, which mirrors the
+// site's remote path (or / without one), as the copies of edited files do.
+// Empty when the folder is outside that tree or there is no local folder.
+function localFor(site, remote) {
+  if (!site.localPath) return '';
+  const base = ('/' + (site.remotePath || '').replace(/^\/+/, '')).replace(/\/+$/, '') || '/';
+  const r = remote.replace(/\/+$/, '') || '/';
+  const local = site.localPath.replace(/\/+$/, '');
+  if (r === base) return local;
+  const pre = base === '/' ? '/' : base + '/';
+  return r.startsWith(pre) ? local + '/' + r.slice(pre.length) : '';
+}
+
 async function syncDialog(site) {
   const ex = (await Go.DefaultExcludes()).join(', ');
   let planned = null;
   const o = dialog(`Sincronizza ${site.name}`, `
     <div class="form">
-      <label>Cartella locale</label><div class="row2"><input type="text" id="y_local" value="${esc(site.localPath || '')}" placeholder="/Users/…/progetto" spellcheck="false" style="flex:1"><button class="btn" id="y_pick">Scegli…</button></div>
+      <label>Cartella locale</label><div class="row2"><input type="text" id="y_local" value="${esc(localFor(site, S.cwd))}" placeholder="/Users/…/progetto" spellcheck="false" style="flex:1"><button class="btn" id="y_pick">Scegli…</button></div>
       <label>Cartella remota</label><input type="text" id="y_remote" value="${esc(S.cwd)}" spellcheck="false">
       <label>Direzione</label><div class="seg">
         <label><input type="radio" name="y_dir" value="up" checked> ${icon('upload')} Locale → server</label>
@@ -895,7 +908,18 @@ $('#panel').addEventListener('click', async (e) => {
   if (b === 'reveal') Go.RevealLocal(j.local + '/' + baseName(j.remote));
   if (b === 'edreveal') Go.RevealLocal(ed.local).catch((err) => toast(errMsg(err), true));
   if (b === 'reopen') openEdit(ed.siteId, ed.remote).catch((err) => toast(errMsg(err), true));
-  if (b === 'stop') { await Go.CloseEdit(ed.id); S.edits.delete(ed.id); renderBottom(); }
+  if (b === 'stop') {
+    const kept = await Go.CloseEdit(ed.id);
+    S.edits.delete(ed.id); renderBottom();
+    if (kept) {
+      dialog('Modifiche non caricate', `
+        <p>Le ultime modifiche a <b>${esc(baseName(ed.remote))}</b> non sono sul server, quindi la copia locale non è stata cancellata:</p>
+        <div class="hint" style="word-break:break-all;-webkit-user-select:text;user-select:text">${esc(kept)}</div>`, [
+        { label: 'OK' },
+        { label: 'Mostra nel Finder', cls: 'primary', fn: () => Go.RevealLocal(kept) },
+      ]);
+    }
+  }
 });
 
 let lastRefresh = 0;

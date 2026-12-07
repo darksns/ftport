@@ -37,10 +37,10 @@ func (o Opts) policy() Policy {
 }
 
 // DefaultSyncExcludes are skipped by folder sync unless the user changes them.
-var DefaultSyncExcludes = []string{".DS_Store", ".git", ".svn", "node_modules", "Thumbs.db", "*.ftport-part", ".*.ftport.part"}
+var DefaultSyncExcludes = []string{".DS_Store", ".git", ".svn", "node_modules", "Thumbs.db", "*.ftport-part", ".*.ftport.part", ".*.ftport-old"}
 
 func excluded(name string, pats []string) bool {
-	if name == ".DS_Store" || strings.HasSuffix(name, ".ftport-part") || strings.HasSuffix(name, ".ftport.part") {
+	if name == ".DS_Store" || strings.HasSuffix(name, ".ftport-part") || strings.HasSuffix(name, ".ftport.part") || strings.HasSuffix(name, ".ftport-old") {
 		return true
 	}
 	for _, p := range pats {
@@ -50,6 +50,9 @@ func excluded(name string, pats []string) bool {
 	}
 	return false
 }
+
+// trashLocal removes a local file or folder during a sync; tests replace it.
+var trashLocal = MoveToTrash
 
 // ---------------- counting I/O ----------------
 
@@ -68,9 +71,14 @@ func (c counter) add(k int) error {
 }
 
 type countingReader struct {
-	r io.Reader
-	c counter
+	r    io.Reader
+	c    counter
+	size int64 // bytes expected, 0 if unknown
 }
+
+// Size lets the SFTP client see how much is coming: with it, it sends many
+// write requests at once instead of waiting for each 32 KB packet's reply.
+func (r countingReader) Size() int64 { return r.size }
 
 func (r countingReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
@@ -127,6 +135,9 @@ func (d *dirCache) forget(p string) { delete(d.m, path.Dir(p)) }
 // read or set (FTP servers without UNIX.mode/STAT or SITE CHMOD) or the
 // target is a link, the file is overwritten in place instead.
 func StoreFile(c Client, remote string, r io.Reader, atomic bool, existing *Entry) error {
+	if g, ok := c.(*guarded); ok && g.site.ReadOnly {
+		return ErrReadOnly // before keepableMode, which may send SITE CHMOD
+	}
 	if !atomic {
 		return c.Store(remote, r)
 	}
@@ -309,7 +320,11 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 			if err != nil {
 				break
 			}
-			err = StoreFile(c, it.Remote, countingReader{in, counter{ctx, &done, tick}}, opts.Atomic, it.exists)
+			var size int64
+			if st, serr := in.Stat(); serr == nil {
+				size = st.Size()
+			}
+			err = StoreFile(c, it.Remote, countingReader{in, counter{ctx, &done, tick}, size}, opts.Atomic, it.exists)
 			in.Close()
 			if err == nil && !it.Mod.IsZero() {
 				c.SetModTime(it.Remote, it.Mod) // best effort: keeps "changed" comparisons exact
@@ -340,7 +355,7 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 		case "delete-remote":
 			err = RemoveAll(c, it.Remote)
 		case "delete-local":
-			err = os.RemoveAll(it.Local)
+			err = trashLocal(it.Local) // recoverable from the Trash
 		}
 		if err != nil {
 			where := it.Remote

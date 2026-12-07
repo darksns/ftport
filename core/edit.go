@@ -341,8 +341,10 @@ func (e *Editor) Sessions() []EditSession {
 }
 
 // Close stops watching a session and deletes its local copy, unless it
-// lives in the site's local folder.
-func (e *Editor) Close(id string) {
+// lives in the site's local folder or holds changes the server does not have
+// (an upload failed or has not run yet): such a copy is the only one of the
+// user's work, so it is kept and its path returned.
+func (e *Editor) Close(id string) (kept string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for k, s := range e.sessions {
@@ -353,12 +355,20 @@ func (e *Editor) Close(id string) {
 				e.watcher.Remove(dir)
 				delete(e.dirs, dir)
 			}
+			if s.timer != nil {
+				s.timer.Stop()
+			}
 			if !s.Keep {
-				os.Remove(k)
+				if data, err := os.ReadFile(k); err == nil && sha256.Sum256(data) != s.hash {
+					kept = k
+				} else {
+					os.Remove(k)
+				}
 			}
 			delete(e.sessions, k)
 		}
 	}
+	return kept
 }
 
 func (e *Editor) emit(s EditSession) {
@@ -456,7 +466,7 @@ func (e *Editor) uploadOnce(local string) {
 			if e, err := c.Stat(remote); err == nil {
 				existing = &e
 			}
-			return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}}, LoadSettings().AtomicUploads, existing)
+			return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}, int64(len(data))}, LoadSettings().AtomicUploads, existing)
 		})
 	}()
 

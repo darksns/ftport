@@ -20,13 +20,16 @@ const (
 )
 
 type Job struct {
-	ID         string    `json:"id"`
-	SiteID     string    `json:"siteId"`
-	SiteName   string    `json:"siteName"`
-	Direction  string    `json:"direction"` // upload | download | sync-up | sync-down
-	Policy     Policy    `json:"policy,omitempty"`
-	Delete     bool      `json:"delete,omitempty"`  // sync: remove extra files on the destination
-	Exclude    []string  `json:"exclude,omitempty"` // sync: name patterns to skip
+	ID        string   `json:"id"`
+	SiteID    string   `json:"siteId"`
+	SiteName  string   `json:"siteName"`
+	Direction string   `json:"direction"` // upload | download | sync-up | sync-down
+	Policy    Policy   `json:"policy,omitempty"`
+	Delete    bool     `json:"delete,omitempty"`  // sync: remove extra files on the destination
+	Exclude   []string `json:"exclude,omitempty"` // sync: name patterns to skip
+	// Approved lists the deletions of the preview the user accepted
+	// (DeleteKeys); a sync with Delete stops if its plan has others.
+	Approved   []string  `json:"-"`
 	Local      string    `json:"local"`
 	Remote     string    `json:"remote"`
 	Status     JobStatus `json:"status"`
@@ -264,6 +267,10 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 		case "sync-up", "sync-down":
 			var items []Item
 			items, err = PlanSync(c, j.Local, j.Remote, strings.TrimPrefix(j.Direction, "sync-"), j.Delete, j.Exclude)
+			if bad := UnapprovedDeletes(items, j.Approved); err == nil && j.Delete && len(bad) > 0 {
+				_, rel, _ := strings.Cut(bad[0], " ")
+				err = fmt.Errorf("dopo l'anteprima sono cambiati i file da eliminare (%d non previsti, es. %s): rifai l'anteprima", len(bad), rel)
+			}
 			if err == nil {
 				err = Run(ctx, c, items, opts, prog)
 			}

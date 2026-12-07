@@ -74,10 +74,30 @@ func Connect(s *Site, override string) (Client, error) {
 	return &guarded{Client: c, site: s}, nil
 }
 
-// guarded enforces per-site permissions (read-only / no-delete).
+// guarded enforces per-site permissions (read-only / no-delete) and drops
+// listed names that are not safe to use as a path component.
 type guarded struct {
 	Client
 	site *Site
+}
+
+// safeName reports whether a name listed by a server can be joined to a
+// path. Names come from the server and are not trusted: one with a slash, or
+// "." / "..", would point outside the folder it was listed in, and a download
+// would write outside the chosen local folder.
+func safeName(n string) bool {
+	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, "/\x00")
+}
+
+func (g *guarded) List(dir string) ([]Entry, error) {
+	list, err := g.Client.List(dir)
+	out := list[:0]
+	for _, e := range list {
+		if safeName(e.Name) {
+			out = append(out, e)
+		}
+	}
+	return out, err
 }
 
 func (g *guarded) Store(p string, r io.Reader) error {
@@ -171,25 +191,81 @@ func ResolvePath(c Client, s *Site, p string) string {
 	return path.Clean(path.Join(base, p))
 }
 
-// RemoveAll deletes a file or a directory tree.
+// linkStater is implemented by clients that can describe a path without
+// following a final symlink (SFTP).
+type linkStater interface {
+	Lstat(p string) (Entry, error)
+}
+
+// Lstat describes p itself: if p is a symlink, IsLink is true and the link is
+// not followed. Without native support the entry comes from the listing of
+// the parent folder, as the user sees it.
+func Lstat(c Client, p string) (Entry, error) {
+	p = path.Clean(p)
+	if p == "/" {
+		return Entry{Name: "/", Path: "/", IsDir: true}, nil
+	}
+	if ls, ok := unwrap(c).(linkStater); ok {
+		return ls.Lstat(p)
+	}
+	items, err := c.List(path.Dir(p))
+	if err != nil {
+		return c.Stat(p)
+	}
+	for _, it := range items {
+		if it.Name == path.Base(p) {
+			return it, nil
+		}
+	}
+	return Entry{}, fmt.Errorf("%s: %w", p, ErrNotFound)
+}
+
+// RemoveAll deletes a file or a directory tree. A symlink is removed itself
+// and never followed: following one to a folder would delete the files of
+// that folder, which lives elsewhere (a shared uploads folder, public_html
+// behind www).
 func RemoveAll(c Client, p string) error {
-	e, err := c.Stat(p)
+	e, err := Lstat(c, p)
 	if err != nil {
 		return err
 	}
-	if !e.IsDir {
-		return c.Remove(p)
+	return removeEntry(c, e)
+}
+
+func removeEntry(c Client, e Entry) error {
+	if e.IsLink || !e.IsDir {
+		return c.Remove(e.Path)
 	}
-	items, err := c.List(p)
+	items, err := c.List(e.Path)
 	if err != nil {
 		return err
 	}
 	for _, it := range items {
-		if err := RemoveAll(c, it.Path); err != nil {
+		if err := removeEntry(c, it); err != nil {
 			return err
 		}
 	}
-	return c.RemoveDir(p)
+	return c.RemoveDir(e.Path)
+}
+
+// replaceAside renames tmp over target on servers that refuse to rename over
+// an existing file. target is moved aside first and put back if tmp cannot
+// take its place, so a failure never leaves the site without the file; the
+// old copy is deleted only once the new one is in place. first is the error
+// of the plain rename, returned when target cannot even be moved aside.
+func replaceAside(rename func(from, to string) error, remove func(string) error, tmp, target string, first error) error {
+	old := path.Join(path.Dir(target), "."+path.Base(target)+"."+NewID()[:6]+".ftport-old")
+	if err := rename(target, old); err != nil {
+		return first
+	}
+	if err := rename(tmp, target); err != nil {
+		if rerr := rename(old, target); rerr != nil {
+			return fmt.Errorf("%w (il file originale è rimasto in %s)", err, old)
+		}
+		return err
+	}
+	remove(old)
+	return nil
 }
 
 // Exists reports whether p exists. It looks for the exact name in the parent
