@@ -50,6 +50,7 @@ type Site struct {
 	ReadOnly     bool     `json:"readOnly,omitempty"`
 	NoDelete     bool     `json:"noDelete,omitempty"`
 	InsecureTLS  bool     `json:"insecureTLS,omitempty"`
+	TrustedCert  string   `json:"trustedCert,omitempty"` // sha256 of an accepted certificate
 	DisableEPSV  bool     `json:"disableEPSV,omitempty"`
 	ImportedFrom string   `json:"importedFrom,omitempty"`
 }

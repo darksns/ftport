@@ -69,6 +69,8 @@ export function SaveSettings(arg1:core.Settings):Promise<void>;
 
 export function SaveSite(arg1:core.Site,arg2:string):Promise<core.Site>;
 
+export function TrustCert(arg1:string,arg2:string):Promise<void>;
+
 export function Upload(arg1:string,arg2:Array<string>,arg3:string):Promise<void>;
 
 export function UploadPick(arg1:string,arg2:string,arg3:boolean):Promise<void>;

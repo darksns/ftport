@@ -209,6 +209,7 @@ export namespace core {
 	    readOnly?: boolean;
 	    noDelete?: boolean;
 	    insecureTLS?: boolean;
+	    trustedCert?: string;
 	    disableEPSV?: boolean;
 	    importedFrom?: string;
 	
@@ -233,6 +234,7 @@ export namespace core {
 	        this.readOnly = source["readOnly"];
 	        this.noDelete = source["noDelete"];
 	        this.insecureTLS = source["insecureTLS"];
+	        this.trustedCert = source["trustedCert"];
 	        this.disableEPSV = source["disableEPSV"];
 	        this.importedFrom = source["importedFrom"];
 	    }
@@ -258,6 +260,7 @@ export namespace main {
 	    readOnly?: boolean;
 	    noDelete?: boolean;
 	    insecureTLS?: boolean;
+	    trustedCert?: string;
 	    disableEPSV?: boolean;
 	    importedFrom?: string;
 	    path: string;
@@ -284,6 +287,7 @@ export namespace main {
 	        this.readOnly = source["readOnly"];
 	        this.noDelete = source["noDelete"];
 	        this.insecureTLS = source["insecureTLS"];
+	        this.trustedCert = source["trustedCert"];
 	        this.disableEPSV = source["disableEPSV"];
 	        this.importedFrom = source["importedFrom"];
 	        this.path = source["path"];

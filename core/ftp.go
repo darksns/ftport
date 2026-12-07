@@ -1,14 +1,12 @@
 package core
 
 import (
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"path"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -31,7 +29,7 @@ func dialFTP(s *Site, pass string) (Client, error) {
 	}
 	addr := net.JoinHostPort(s.Host, strconv.Itoa(port))
 	opts := []ftp.DialOption{ftp.DialWithTimeout(20 * time.Second)}
-	tlsConf := &tls.Config{ServerName: s.Host, InsecureSkipVerify: s.InsecureTLS}
+	tlsConf := tlsConfig(s)
 	switch s.Protocol {
 	case ProtoFTPS:
 		opts = append(opts, ftp.DialWithExplicitTLS(tlsConf))
@@ -43,8 +41,9 @@ func dialFTP(s *Site, pass string) (Client, error) {
 	}
 	conn, err := ftp.Dial(addr, opts...)
 	if err != nil {
-		if strings.Contains(err.Error(), "certificate") {
-			return nil, fmt.Errorf("%w (if you trust this server, enable insecureTLS on the site)", err)
+		var ce *CertError
+		if errors.As(err, &ce) {
+			return nil, ce
 		}
 		return nil, err
 	}

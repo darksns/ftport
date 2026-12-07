@@ -276,6 +276,9 @@ func isPermanent(err error) bool {
 	if errors.Is(err, core.ErrReadOnly) || errors.Is(err, core.ErrNoDelete) || errors.Is(err, core.ErrNotFound) {
 		return true
 	}
+	if strings.Contains(err.Error(), "CERT_UNTRUSTED") {
+		return true
+	}
 	m := strings.ToLower(err.Error())
 	for _, k := range []string{"no such file", "not found", "permission denied", "550", "553", "exists"} {
 		if strings.Contains(m, k) {
@@ -323,6 +326,19 @@ func (a *App) Connect(id, password string, remember bool) (string, error) {
 }
 
 func (a *App) Disconnect(id string) { a.dropConn(id) }
+
+// TrustCert remembers the certificate the user accepted for this site.
+func (a *App) TrustCert(id, fingerprint string) error {
+	a.dropConn(id)
+	return core.Update(func(st *core.Store) error {
+		s, err := st.Find(id)
+		if err != nil {
+			return err
+		}
+		s.TrustedCert = fingerprint
+		return nil
+	})
+}
 
 func (a *App) List(id, dir string) ([]core.Entry, error) {
 	var out []core.Entry

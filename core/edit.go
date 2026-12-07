@@ -39,7 +39,7 @@ type Editor struct {
 	dirs     map[string]int
 	OnChange func(EditSession)
 	Password func(siteID string) string
-	App      func() string // editor app name; "" = macOS default
+	App      func() string            // editor app name; "" = macOS default
 	Launch   func(local string) error // overrides how the file is opened (tests)
 }
 

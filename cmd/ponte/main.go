@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -142,6 +143,10 @@ func findSite(ref string) *core.Site {
 func connect(ref string) (*core.Site, core.Client) {
 	s := findSite(ref)
 	c, err := core.Connect(s, os.Getenv("PONTE_PASSWORD"))
+	var ce *core.CertError
+	if errors.As(err, &ce) {
+		fail(fmt.Errorf("connecting to %s: %s (%s; fingerprint %s)", s.FullPath(), core.CertHint, ce.Info.Reason, ce.Info.Fingerprint))
+	}
 	if err != nil {
 		fail(fmt.Errorf("connecting to %s: %w", s.FullPath(), err))
 	}

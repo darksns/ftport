@@ -328,7 +328,7 @@ func ApplyImport(source string, items []Imported, skipped []string) (ImportResul
 			if ex, ok := byKey[s.ImportedFrom]; ok {
 				s.ID = ex.ID
 				// keep local permission choices
-				s.ReadOnly, s.NoDelete, s.InsecureTLS = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS
+				s.ReadOnly, s.NoDelete, s.InsecureTLS, s.TrustedCert = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS, ex.TrustedCert
 				res.Updated++
 			} else {
 				res.Added++

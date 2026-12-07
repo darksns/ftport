@@ -302,6 +302,13 @@ async function openSite(id, password = '', remember = false) {
   } catch (e) {
     S.loading = false;
     renderFiles();
+    const raw = rawErr(e);
+    const ci = raw.indexOf('CERT_UNTRUSTED:');
+    if (ci >= 0) {
+      let info = null;
+      try { info = JSON.parse(raw.slice(ci + 15)); } catch (_) { /* fall through */ }
+      if (info) { renderFiles('Certificato non verificato'); certDialog(site, info); renderTree(); renderTop(); return; }
+    }
     if (needsPassword(e)) {
       passwordDialog(site, rawErr(e).includes(':') ? errMsg(e) : '');
     } else {
@@ -755,6 +762,25 @@ function passwordDialog(site, reason) {
     <label style="display:flex;gap:6px;margin-top:10px;align-items:center"><input type="checkbox" id="rem" checked> Salva nel Portachiavi</label>`, [
     { label: 'Annulla' },
     { label: 'Connetti', cls: 'primary', fn: (o) => { openSite(site.id, $('#pw', o).value, $('#rem', o).checked); } },
+  ]);
+}
+
+function certDialog(site, c) {
+  const fp = c.fingerprint.match(/.{2}/g).join(':').toUpperCase();
+  const d = (x) => (x && !x.startsWith('0001') ? new Date(x).toLocaleDateString('it-IT') : '—');
+  dialog('Certificato non verificato', `
+    <p>${esc(c.reason)}.</p>
+    <div class="form" style="grid-template-columns:110px 1fr">
+      <label>Server</label><div>${esc(c.host)}</div>
+      <label>Intestato a</label><div>${esc(c.subject || '—')}</div>
+      <label>Nomi validi</label><div class="hint" style="-webkit-user-select:text;user-select:text">${esc((c.names || []).slice(0, 6).join(', '))}${(c.names || []).length > 6 ? ' …' : ''}</div>
+      <label>Emesso da</label><div>${esc(c.issuer || '—')}</div>
+      <label>Validità</label><div>${d(c.notBefore)} – ${d(c.notAfter)}</div>
+      <label>SHA-256</label><div class="hint" style="font-family:var(--mono);word-break:break-all;-webkit-user-select:text;user-select:text">${esc(fp)}</div>
+    </div>
+    <p style="margin-top:12px">Succede spesso sugli hosting condivisi (il certificato è del server, non del dominio). Se ti fidi, Ponte ricorderà questo certificato per il sito e ti avviserà se cambia.</p>`, [
+    { label: 'Annulla' },
+    { label: 'Accetta e connetti', cls: 'primary', fn: async () => { await Go.TrustCert(site.id, c.fingerprint); openSite(site.id); } },
   ]);
 }
 
