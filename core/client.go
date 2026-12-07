@@ -135,6 +135,22 @@ func (g *guarded) RemoveDir(p string) error {
 	return g.Client.RemoveDir(p)
 }
 
+// timeKeeper is implemented by clients that can tell whether the modification
+// times they list are exact to the second and can be set after an upload.
+type timeKeeper interface{ ExactTimes() bool }
+
+// ExactTimes reports whether remote modification times can be compared with
+// local ones for equality. Clients that do not say are assumed exact.
+func ExactTimes(c Client) bool {
+	if g, ok := c.(*guarded); ok {
+		c = g.Client
+	}
+	if t, ok := c.(timeKeeper); ok {
+		return t.ExactTimes()
+	}
+	return true
+}
+
 // ResolvePath makes p absolute against the site's remote root / home.
 func ResolvePath(c Client, s *Site, p string) string {
 	if strings.HasPrefix(p, "/") {
@@ -169,6 +185,25 @@ func RemoveAll(c Client, p string) error {
 		}
 	}
 	return c.RemoveDir(p)
+}
+
+// Exists reports whether p exists. It looks for the exact name in the parent
+// listing, because Stat can match case-insensitively on some servers.
+func Exists(c Client, p string) (bool, error) {
+	p = path.Clean(p)
+	if p == "/" {
+		return true, nil
+	}
+	items, err := c.List(path.Dir(p))
+	if err != nil {
+		return false, err
+	}
+	for _, it := range items {
+		if it.Name == path.Base(p) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // MkdirAll creates p and any missing parents.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,8 +32,36 @@ type EditSession struct {
 	Keep       bool      `json:"keep,omitempty"` // local copy lives in the site's local folder and is not deleted on close
 	Error      string    `json:"error,omitempty"`
 
-	hash  [32]byte
+	hash  [32]byte // content the server has, as far as this session knows
 	timer *time.Timer
+	busy  bool // an upload is running
+	dirty bool // the file was saved again while uploading
+}
+
+// Open modes, for when the local copy differs from the server's.
+const (
+	EditAsk    = ""       // fail with LocalDiffersError
+	EditServer = "server" // replace the local copy with the server's
+	EditLocal  = "local"  // keep the local copy: it is uploaded at the next save
+)
+
+// LocalDiff describes a local copy that differs from the file on the server.
+type LocalDiff struct {
+	Local      string    `json:"local"`
+	Remote     string    `json:"remote"`
+	LocalSize  int64     `json:"localSize"`
+	LocalMod   time.Time `json:"localMod"`
+	RemoteSize int64     `json:"remoteSize"`
+	RemoteMod  time.Time `json:"remoteMod"`
+}
+
+// LocalDiffersError stops Open from overwriting local work: the local copy
+// exists, differs from the server and was not uploaded by this session.
+type LocalDiffersError struct{ Info LocalDiff }
+
+func (e *LocalDiffersError) Error() string {
+	b, _ := json.Marshal(e.Info)
+	return "LOCAL_DIFFERS:" + string(b)
 }
 
 type Editor struct {
@@ -42,8 +71,9 @@ type Editor struct {
 	dirs     map[string]int
 	OnChange func(EditSession)
 	Password func(siteID string) string
-	App      func() string            // editor app name; "" = macOS default
-	Launch   func(local string) error // overrides how the file is opened (tests)
+	App      func() string                              // editor app name; "" = macOS default
+	Launch   func(local string) error                   // overrides how the file is opened (tests)
+	Dial     func(siteID string) (*Site, Client, error) // overrides how sites are reached (tests)
 }
 
 func NewEditor() (*Editor, error) {
@@ -79,6 +109,9 @@ func editLocalPath(site *Site, remote string) (string, bool) {
 }
 
 func (e *Editor) connect(siteID string) (*Site, Client, error) {
+	if e.Dial != nil {
+		return e.Dial(siteID)
+	}
 	st, err := LoadStore()
 	if err != nil {
 		return nil, nil, err
@@ -96,7 +129,10 @@ func (e *Editor) connect(siteID string) (*Site, Client, error) {
 }
 
 // Open downloads the remote file, opens it in the editor and starts watching.
-func (e *Editor) Open(siteID, remote string) (EditSession, error) {
+// If a local copy already exists with different content that this session did
+// not upload (e.g. the site's local folder is the user's project), mode says
+// which one wins; with EditAsk Open returns a *LocalDiffersError instead.
+func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	site, c, err := e.connect(siteID)
 	if err != nil {
 		return EditSession{}, err
@@ -114,6 +150,30 @@ func (e *Editor) Open(siteID, remote string) (EditSession, error) {
 	if err := c.Retrieve(remote, &buf); err != nil {
 		return EditSession{}, err
 	}
+	serverHash := sha256.Sum256(buf.Bytes())
+
+	write := true
+	if cur, err := os.ReadFile(local); err == nil {
+		lh := sha256.Sum256(cur)
+		e.mu.Lock()
+		known := e.sessions[local]
+		synced := known != nil && known.hash == lh // nothing unsaved: safe to refresh
+		e.mu.Unlock()
+		switch {
+		case lh == serverHash, mode == EditLocal:
+			write = false
+		case mode == EditServer, synced:
+		default:
+			d := LocalDiff{Local: local, Remote: remote, LocalSize: int64(len(cur)), RemoteSize: int64(buf.Len())}
+			if fi, err := os.Stat(local); err == nil {
+				d.LocalMod = fi.ModTime()
+			}
+			if re, err := c.Stat(remote); err == nil {
+				d.RemoteMod = re.ModTime
+			}
+			return EditSession{}, &LocalDiffersError{d}
+		}
+	}
 
 	e.mu.Lock()
 	s, exists := e.sessions[local]
@@ -121,7 +181,7 @@ func (e *Editor) Open(siteID, remote string) (EditSession, error) {
 		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Keep: keep, Opened: time.Now()}
 		e.sessions[local] = s
 	}
-	s.hash = sha256.Sum256(buf.Bytes())
+	s.hash = serverHash
 	s.State, s.Error = "watching", ""
 	dir := filepath.Dir(local)
 	if e.dirs[dir] == 0 {
@@ -133,8 +193,10 @@ func (e *Editor) Open(siteID, remote string) (EditSession, error) {
 	snap := *s
 	e.mu.Unlock()
 
-	if err := os.WriteFile(local, buf.Bytes(), fileMode); err != nil {
-		return EditSession{}, err
+	if write {
+		if err := os.WriteFile(local, buf.Bytes(), fileMode); err != nil {
+			return EditSession{}, err
+		}
 	}
 	if e.Launch != nil {
 		e.emit(snap)
@@ -218,7 +280,39 @@ func (e *Editor) loop() {
 	}
 }
 
+// upload sends the local file to the server. Uploads of one file never run
+// in parallel: a save that arrives while one is running marks the session
+// dirty and the running upload goes round again with the new content, so the
+// server always ends up with the last save.
 func (e *Editor) upload(local string) {
+	e.mu.Lock()
+	s := e.sessions[local]
+	if s == nil || s.busy {
+		if s != nil {
+			s.dirty = true
+		}
+		e.mu.Unlock()
+		return
+	}
+	s.busy = true
+	e.mu.Unlock()
+	for {
+		e.uploadOnce(local)
+		e.mu.Lock()
+		s = e.sessions[local]
+		if s == nil || !s.dirty {
+			if s != nil {
+				s.busy = false
+			}
+			e.mu.Unlock()
+			return
+		}
+		s.dirty = false
+		e.mu.Unlock()
+	}
+}
+
+func (e *Editor) uploadOnce(local string) {
 	data, err := os.ReadFile(local)
 	if err != nil {
 		return // file mid-replace; next event will retry

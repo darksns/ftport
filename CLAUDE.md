@@ -40,10 +40,13 @@ wails build -clean && go build -o build/bin/ftport ./cmd/ftport
 
 ## Comportamenti da conoscere
 
-- **Modifica remota**: se il sito ha `localPath`, la copia va in `localPath/<percorso relativo a remotePath>` e resta dopo la chiusura (fa da backup); se il file è fuori da `remotePath` o non c'è `localPath`, va in `~/Library/Caches/FTPort/edit/<id-sito>/…` e viene cancellata alla chiusura. Riaprire un file sovrascrive la copia locale con quella del server.
+- **Modifica remota**: se il sito ha `localPath`, la copia va in `localPath/<percorso relativo a remotePath>` e resta dopo la chiusura (fa da backup); se il file è fuori da `remotePath` o non c'è `localPath`, va in `~/Library/Caches/FTPort/edit/<id-sito>/…` e viene cancellata alla chiusura. Se la copia locale esiste già ed è diversa da quella del server (e non è stata caricata da questa sessione), `Editor.Open` non la sovrascrive: restituisce `LOCAL_DIFFERS:{json}` e l'app chiede se aprire la copia locale (`mode` "local", caricata al primo salvataggio) o quella del server ("server"). Gli upload di uno stesso file sono in serie: un salvataggio durante un upload viene caricato subito dopo.
 - **Primo collegamento**: se il sito non ha `localPath` e `backupAsked` è falso, compare un popup che propone `~/FTPort-backup/<cartella>/<sito>`. È facoltativo e viene mostrato una volta sola.
 - `localPath` è anche la cartella proposta nella sincronizzazione.
 - Siti `readOnly` / `noDelete`: rispettarli sia nell'app sia nella CLI.
+- Confronto date ("solo se diversi", sync): se il server FTP non elenca i secondi (MLSD) o non permette di impostare la data (MFMT), `ExactTimes` è falso e si ricarica solo un file locale più recente di quello remoto, altrimenti ogni sync ricaricherebbe tutto.
+- Nuovo file, rinomina (app) e `ftport mv` (senza `--force`) non sovrascrivono mai un elemento esistente.
+- `core/mem_test.go` ha un `Client` in memoria (`memFS`) per testare trasferimenti, sync e modifica remota senza server.
 - Un sito si identifica con id, `"Cartella/Nome"` o nome univoco (`Store.Find`).
 
 ## Convenzioni

@@ -170,7 +170,13 @@ func parseMode(s string) (uint32, bool) {
 	return m, true
 }
 
-func needsTransfer(p Policy, srcSize int64, srcMod time.Time, exists bool, dstSize int64, dstMod time.Time) (bool, string) {
+// needsTransfer decides whether a source file has to be copied over the
+// destination. dstExact says whether the destination's modification time is
+// trustworthy: false for FTP servers that list times without seconds (no
+// MLSD) or cannot set them after an upload (no MFMT). There an uploaded file
+// carries the upload time, so only a source newer than the destination counts
+// as a change; comparing for equality would re-upload everything every time.
+func needsTransfer(p Policy, srcSize int64, srcMod time.Time, exists bool, dstSize int64, dstMod time.Time, dstExact bool) (bool, string) {
 	if !exists {
 		return true, "nuovo"
 	}
@@ -181,11 +187,20 @@ func needsTransfer(p Policy, srcSize int64, srcMod time.Time, exists bool, dstSi
 		if srcSize != dstSize {
 			return true, "dimensione diversa"
 		}
+		if srcMod.IsZero() || dstMod.IsZero() {
+			return false, "uguale"
+		}
 		d := srcMod.Sub(dstMod)
+		if !dstExact {
+			if d > 2*time.Second {
+				return true, "più recente"
+			}
+			return false, "uguale"
+		}
 		if d < 0 {
 			d = -d
 		}
-		if !srcMod.IsZero() && !dstMod.IsZero() && d > 2*time.Second {
+		if d > 2*time.Second {
 			return true, "data diversa"
 		}
 		return false, "uguale"
@@ -313,10 +328,11 @@ func PlanUpload(c Client, local, remote string, opts Opts) ([]Item, error) {
 		remote = path.Join(remote, filepath.Base(local))
 	}
 	dc := newDirCache(c)
+	exact := ExactTimes(c)
 	var items []Item
 	add := func(lp, rp, rel string, fi os.FileInfo) {
 		ex, ok := dc.lookup(rp)
-		do, why := needsTransfer(opts.policy(), fi.Size(), fi.ModTime(), ok, ex.Size, ex.ModTime)
+		do, why := needsTransfer(opts.policy(), fi.Size(), fi.ModTime(), ok, ex.Size, ex.ModTime, exact)
 		if !do {
 			return
 		}
@@ -377,7 +393,7 @@ func PlanDownload(c Client, remote, local string, opts Opts) ([]Item, error) {
 		if exists {
 			sz, mt = st.Size(), st.ModTime()
 		}
-		do, why := needsTransfer(opts.policy(), en.Size, en.ModTime, exists, sz, mt)
+		do, why := needsTransfer(opts.policy(), en.Size, en.ModTime, exists, sz, mt, true)
 		if do {
 			items = append(items, Item{Action: "download", Rel: rel, Local: lp, Remote: en.Path, Size: en.Size, Mod: en.ModTime, Reason: why})
 		}

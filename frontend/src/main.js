@@ -491,10 +491,7 @@ async function action(a, arg) {
       case 'edit': {
         const e = arg || sel[0];
         if (!e || e.isDir) return;
-        await Go.Edit(s.id, e.path);
-        toast(`Aperto ${e.name}: ogni salvataggio viene caricato sul server`);
-        switchPanel('edits');
-        return;
+        return await openEdit(s.id, e.path);
       }
       case 'mkdir':
         return promptDialog('Nuova cartella', 'Nome', '', async (v) => { await Go.Mkdir(s.id, joinPath(S.cwd, v)); refresh(); });
@@ -524,6 +521,41 @@ async function action(a, arg) {
       }
     }
   } catch (e) { toast(errMsg(e), true); }
+}
+
+// ---------------------------------------------------------------- remote editing
+// openEdit opens a remote file in the editor. When the local copy already
+// exists with changes of its own (e.g. the site's local folder is the project
+// folder) the server refuses to overwrite it and we ask which version to use.
+async function openEdit(siteId, remote, mode = '') {
+  try {
+    await Go.Edit(siteId, remote, mode);
+  } catch (e) {
+    const raw = rawErr(e);
+    const i = raw.indexOf('LOCAL_DIFFERS:');
+    if (i < 0) throw e;
+    let d;
+    try { d = JSON.parse(raw.slice(i + 14)); } catch (_) { throw e; }
+    return localDiffersDialog(siteId, remote, d);
+  }
+  toast(`Aperto ${baseName(remote)}: ogni salvataggio viene caricato sul server`);
+  switchPanel('edits');
+}
+
+function localDiffersDialog(siteId, remote, d) {
+  const when = (x) => (x && !x.startsWith('0001') ? fmtDate(x) : '—');
+  dialog(`“${baseName(remote)}” è diverso in locale`, `
+    <p>La copia locale non coincide con quella sul server. Scegli quale aprire: l'altra non viene toccata.</p>
+    <div class="form" style="grid-template-columns:110px 1fr">
+      <label>In locale</label><div>${fmtSize(d.localSize)} · modificato ${when(d.localMod)}</div>
+      <label>Sul server</label><div>${fmtSize(d.remoteSize)} · modificato ${when(d.remoteMod)}</div>
+      <label>File locale</label><div class="hint" style="word-break:break-all;-webkit-user-select:text;user-select:text">${esc(d.local)}</div>
+    </div>
+    <p class="hint" style="margin-top:12px">La copia locale viene caricata sul server solo quando la salvi. Usare quella del server sostituisce il file locale.</p>`, [
+    { label: 'Annulla' },
+    { label: 'Usa quella del server', cls: 'danger', fn: () => openEdit(siteId, remote, 'server') },
+    { label: 'Apri la copia locale', cls: 'primary', fn: () => openEdit(siteId, remote, 'local') },
+  ]);
 }
 
 // ---------------------------------------------------------------- transfers
@@ -858,7 +890,7 @@ $('#panel').addEventListener('click', async (e) => {
   if (b === 'retry') Go.RetryJob(j.id);
   if (b === 'reveal') Go.RevealLocal(j.local + '/' + baseName(j.remote));
   if (b === 'edreveal') Go.RevealLocal(ed.local).catch((err) => toast(errMsg(err), true));
-  if (b === 'reopen') Go.Edit(ed.siteId, ed.remote).catch((err) => toast(errMsg(err), true));
+  if (b === 'reopen') openEdit(ed.siteId, ed.remote).catch((err) => toast(errMsg(err), true));
   if (b === 'stop') { await Go.CloseEdit(ed.id); S.edits.delete(ed.id); renderBottom(); }
 });
 

@@ -40,7 +40,7 @@ func TestEditUploadsOnSave(t *testing.T) {
 	}
 	ed, _ := NewEditor()
 	ed.Launch = func(string) error { return nil }
-	s, err := ed.Open(site, file)
+	s, err := ed.Open(site, file, EditServer)
 	if err != nil {
 		t.Fatal(err)
 	}

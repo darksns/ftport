@@ -62,8 +62,8 @@ export function DuplicateSite(arg1) {
   return window['go']['main']['App']['DuplicateSite'](arg1);
 }
 
-export function Edit(arg1, arg2) {
-  return window['go']['main']['App']['Edit'](arg1, arg2);
+export function Edit(arg1, arg2, arg3) {
+  return window['go']['main']['App']['Edit'](arg1, arg2, arg3);
 }
 
 export function EditSessions() {

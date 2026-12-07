@@ -53,7 +53,7 @@ Files (relative paths are resolved against the site's remote path or home):
               --up makes the server like the local folder, --down the opposite.
               Always run with --dry-run first and show the plan to the user.
   ftport mkdir <site> <path>
-  ftport mv    <site> <from> <to>
+  ftport mv    <site> <from> <to> [--force]   (fails if <to> exists, unless --force)
   ftport rm    <site> <path> [--recursive]
   ftport chmod <site> <mode> <path>      (SFTP only, e.g. 644)
 `
@@ -63,7 +63,7 @@ type args struct {
 	flags map[string]string
 }
 
-var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "if-changed": true, "skip-existing": true, "up": true, "down": true, "delete": true, "no-atomic": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true}
+var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "if-changed": true, "skip-existing": true, "up": true, "down": true, "delete": true, "no-atomic": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true, "force": true}
 
 func parse(in []string) args {
 	a := args{flags: map[string]string{}}
@@ -459,12 +459,18 @@ func main() {
 		}
 		out(map[string]interface{}{"path": p})
 	case "mv":
-		need(a, 3, "mv <site> <from> <to>")
+		need(a, 3, "mv <site> <from> <to> [--force]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
 		from, to := core.ResolvePath(c, s, a.pos[1]), core.ResolvePath(c, s, a.pos[2])
 		if e, err := c.Stat(to); err == nil && e.IsDir {
 			to = path.Join(to, path.Base(from))
+		}
+		if from == to {
+			fail(fmt.Errorf("%s: source and destination are the same", from))
+		}
+		if ok, err := core.Exists(c, to); err == nil && ok && !a.has("force") {
+			fail(fmt.Errorf("%s already exists: pass --force to replace it", to))
 		}
 		if err := c.Rename(from, to); err != nil {
 			fail(err)

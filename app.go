@@ -281,7 +281,7 @@ func isPermanent(err error) bool {
 		return true
 	}
 	m := strings.ToLower(err.Error())
-	for _, k := range []string{"no such file", "not found", "permission denied", "550", "553", "exists"} {
+	for _, k := range []string{"no such file", "not found", "permission denied", "550", "553", "exists", "esiste già", "LOCAL_DIFFERS"} {
 		if strings.Contains(m, k) {
 			return true
 		}
@@ -358,12 +358,38 @@ func (a *App) Mkdir(id, p string) error {
 	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Mkdir(p) })
 }
 
+// NewFile creates an empty file; it never truncates an existing one.
 func (a *App) NewFile(id, p string) error {
-	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Store(p, strings.NewReader("")) })
+	return a.withClient(id, func(s *core.Site, c core.Client) error {
+		if err := mustNotExist(c, p); err != nil {
+			return err
+		}
+		return c.Store(p, strings.NewReader(""))
+	})
 }
 
+// Rename refuses to replace an existing file or folder.
 func (a *App) Rename(id, from, to string) error {
-	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Rename(from, to) })
+	return a.withClient(id, func(s *core.Site, c core.Client) error {
+		if path.Clean(from) == path.Clean(to) {
+			return nil
+		}
+		if err := mustNotExist(c, to); err != nil {
+			return err
+		}
+		return c.Rename(from, to)
+	})
+}
+
+func mustNotExist(c core.Client, p string) error {
+	ok, err := core.Exists(c, p)
+	if err != nil {
+		return err
+	}
+	if ok {
+		return fmt.Errorf("esiste già un elemento chiamato “%s”", path.Base(p))
+	}
+	return nil
 }
 
 func (a *App) Delete(id string, paths []string) error {
@@ -524,11 +550,13 @@ func (a *App) RevealLocal(p string) error { return exec.Command("open", "-R", p)
 
 // ---------- remote editing ----------
 
-func (a *App) Edit(id, remote string) (core.EditSession, error) {
+// Edit opens a remote file in the editor. mode is "" (fail with LOCAL_DIFFERS
+// if the local copy has changes of its own), "server" or "local".
+func (a *App) Edit(id, remote, mode string) (core.EditSession, error) {
 	if a.editor == nil {
 		return core.EditSession{}, errors.New("editor non disponibile")
 	}
-	s, err := a.editor.Open(id, remote)
+	s, err := a.editor.Open(id, remote, mode)
 	return s, friendly(err)
 }
 

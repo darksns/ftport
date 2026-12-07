@@ -182,6 +182,14 @@ func (c *ftpClient) SetModTime(p string, t time.Time) error {
 	return c.conn.SetTime(p, t)
 }
 
+// ExactTimes is true when the server lists times to the second (MLSD) and
+// lets us set them after an upload (MFMT).
+func (c *ftpClient) ExactTimes() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conn.IsTimePreciseInList() && c.conn.IsSetTimeSupported()
+}
+
 func (c *ftpClient) Chmod(p string, mode uint32) error {
 	return errors.New("chmod is not supported over FTP yet")
 }

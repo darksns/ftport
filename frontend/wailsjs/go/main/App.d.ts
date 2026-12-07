@@ -33,7 +33,7 @@ export function DownloadConflicts(arg1:Array<string>,arg2:string):Promise<Array<
 
 export function DuplicateSite(arg1:string):Promise<core.Site>;
 
-export function Edit(arg1:string,arg2:string):Promise<core.EditSession>;
+export function Edit(arg1:string,arg2:string,arg3:string):Promise<core.EditSession>;
 
 export function EditSessions():Promise<Array<core.EditSession>>;
 

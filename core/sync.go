@@ -147,6 +147,7 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 	rp := func(rel string) string { return path.Join(remote, rel) }
 
 	if direction == "up" {
+		exact := ExactTimes(c)
 		if !rexists {
 			items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: "."})
 		}
@@ -158,7 +159,7 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		for _, rel := range sortedFiles(lt.files) {
 			l := lt.files[rel]
 			r, ok := rt.files[rel]
-			if do, why := needsTransfer(PolicyChanged, l.Size, l.ModTime, ok, r.Size, r.ModTime); do {
+			if do, why := needsTransfer(PolicyChanged, l.Size, l.ModTime, ok, r.Size, r.ModTime, exact); do {
 				it := Item{Action: "upload", Rel: rel, Local: l.Path, Remote: rp(rel), Size: l.Size, Mod: l.ModTime, Reason: why}
 				if ok {
 					e := r
@@ -194,7 +195,7 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 	for _, rel := range sortedFiles(rt.files) {
 		r := rt.files[rel]
 		l, ok := lt.files[rel]
-		if do, why := needsTransfer(PolicyChanged, r.Size, r.ModTime, ok, l.Size, l.ModTime); do {
+		if do, why := needsTransfer(PolicyChanged, r.Size, r.ModTime, ok, l.Size, l.ModTime, true); do {
 			items = append(items, Item{Action: "download", Rel: rel, Local: lp(rel), Remote: r.Path, Size: r.Size, Mod: r.ModTime, Reason: why})
 		}
 	}
