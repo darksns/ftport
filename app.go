@@ -1,0 +1,480 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path"
+	"strings"
+	"sync"
+
+	"ponte/core"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+// App is the bridge between the web UI and the core package.
+type App struct {
+	ctx    context.Context
+	queue  *core.Queue
+	editor *core.Editor
+
+	mu       sync.Mutex
+	conns    map[string]core.Client // browsing connections, one per site
+	sessPass map[string]string      // passwords entered without "remember"
+}
+
+func NewApp() *App {
+	return &App{conns: map[string]core.Client{}, sessPass: map[string]string{}}
+}
+
+func (a *App) sessionPassword(id string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sessPass[id]
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	set := core.LoadSettings()
+	a.queue = core.NewQueue(set.Workers)
+	a.queue.Password = a.sessionPassword
+	a.queue.OnChange = func(j core.Job) { runtime.EventsEmit(ctx, "job", j) }
+	ed, err := core.NewEditor()
+	if err == nil {
+		ed.Password = a.sessionPassword
+		ed.App = func() string { return core.LoadSettings().EditorApp }
+		ed.OnChange = func(s core.EditSession) { runtime.EventsEmit(ctx, "edit", s) }
+		a.editor = ed
+	}
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, c := range a.conns {
+		c.Close()
+	}
+}
+
+// ---------- sites ----------
+
+type SiteView struct {
+	core.Site
+	Path        string `json:"path"`
+	HasPassword bool   `json:"hasPassword"`
+}
+
+type StoreView struct {
+	Folders []string   `json:"folders"`
+	Sites   []SiteView `json:"sites"`
+}
+
+func (a *App) GetStore() (StoreView, error) {
+	st, err := core.LoadStore()
+	if err != nil {
+		return StoreView{}, err
+	}
+	v := StoreView{Folders: st.Folders, Sites: []SiteView{}}
+	if v.Folders == nil {
+		v.Folders = []string{}
+	}
+	for _, s := range st.Sites {
+		v.Sites = append(v.Sites, SiteView{Site: s, Path: s.FullPath()})
+	}
+	return v, nil
+}
+
+// GetSite returns one site and whether a password is stored for it.
+func (a *App) GetSite(id string) (SiteView, error) {
+	st, err := core.LoadStore()
+	if err != nil {
+		return SiteView{}, err
+	}
+	s, err := st.Find(id)
+	if err != nil {
+		return SiteView{}, err
+	}
+	return SiteView{Site: *s, Path: s.FullPath(), HasPassword: core.HasPassword(s.ID)}, nil
+}
+
+// SaveSite creates or updates a site. An empty password keeps the stored one.
+func (a *App) SaveSite(s core.Site, password string) (core.Site, error) {
+	if s.Name == "" || s.Host == "" {
+		return s, errors.New("nome e host sono obbligatori")
+	}
+	var saved core.Site
+	err := core.Update(func(st *core.Store) error {
+		saved = *st.Upsert(s)
+		return nil
+	})
+	if err != nil {
+		return s, err
+	}
+	if password != "" {
+		if err := core.SetPassword(saved.ID, password); err != nil {
+			return saved, err
+		}
+	}
+	a.dropConn(saved.ID)
+	return saved, nil
+}
+
+func (a *App) DeleteSite(id string) error {
+	a.dropConn(id)
+	return core.Update(func(st *core.Store) error {
+		st.Delete(id)
+		return nil
+	})
+}
+
+func (a *App) DuplicateSite(id string) (core.Site, error) {
+	var saved core.Site
+	err := core.Update(func(st *core.Store) error {
+		s, err := st.Find(id)
+		if err != nil {
+			return err
+		}
+		c := *s
+		c.ID, c.ImportedFrom = "", ""
+		c.Name += " copia"
+		saved = *st.Upsert(c)
+		return nil
+	})
+	if err == nil {
+		if pw, err := core.GetPassword(id); err == nil {
+			core.SetPassword(saved.ID, pw)
+		}
+	}
+	return saved, err
+}
+
+func (a *App) MoveSite(id, folder string) error {
+	return core.Update(func(st *core.Store) error {
+		s, err := st.Find(id)
+		if err != nil {
+			return err
+		}
+		s.Folder = folder
+		return nil
+	})
+}
+
+func (a *App) AddFolder(f string) error {
+	f = core.CleanFolder(f)
+	if f == "" {
+		return errors.New("nome cartella vuoto")
+	}
+	return core.Update(func(st *core.Store) error {
+		st.Folders = append(st.Folders, f)
+		return nil
+	})
+}
+
+func (a *App) RenameFolder(from, to string) error {
+	return core.Update(func(st *core.Store) error {
+		st.RenameFolder(from, to)
+		return nil
+	})
+}
+
+func (a *App) DeleteFolder(f string) error {
+	return core.Update(func(st *core.Store) error { return st.DeleteFolder(f) })
+}
+
+// ---------- import ----------
+
+func (a *App) Import(source string, pick bool) (core.ImportResult, error) {
+	file := core.DefaultFileZillaPath()
+	if source == "transmit" {
+		file = core.DefaultTransmitPath()
+	}
+	if _, err := os.Stat(file); err != nil || pick {
+		f, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Scegli il file da importare"})
+		if err != nil || f == "" {
+			return core.ImportResult{}, errors.New("nessun file selezionato")
+		}
+		file = f
+	}
+	var items []core.Imported
+	var skipped []string
+	var err error
+	prefix := "FileZilla"
+	if source == "transmit" {
+		prefix = "Transmit"
+		items, skipped, err = core.ParseTransmit(file, prefix)
+	} else {
+		items, skipped, err = core.ParseFileZilla(file, prefix)
+	}
+	if err != nil {
+		return core.ImportResult{}, err
+	}
+	return core.ApplyImport(source, items, skipped)
+}
+
+// ---------- browsing ----------
+
+func (a *App) dropConn(id string) {
+	a.mu.Lock()
+	if c := a.conns[id]; c != nil {
+		c.Close()
+		delete(a.conns, id)
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) site(id string) (*core.Site, error) {
+	st, err := core.LoadStore()
+	if err != nil {
+		return nil, err
+	}
+	return st.Find(id)
+}
+
+func (a *App) client(id string) (*core.Site, core.Client, error) {
+	s, err := a.site(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	a.mu.Lock()
+	c := a.conns[id]
+	pw := a.sessPass[id]
+	a.mu.Unlock()
+	if c != nil {
+		return s, c, nil
+	}
+	c, err = core.Connect(s, pw)
+	if err != nil {
+		return s, nil, err
+	}
+	a.mu.Lock()
+	a.conns[id] = c
+	a.mu.Unlock()
+	return s, c, nil
+}
+
+// withClient runs fn, reconnecting once if the connection went stale.
+func (a *App) withClient(id string, fn func(*core.Site, core.Client) error) error {
+	s, c, err := a.client(id)
+	if err != nil {
+		return friendly(err)
+	}
+	if err = fn(s, c); err == nil || isPermanent(err) {
+		return friendly(err)
+	}
+	a.dropConn(id)
+	s, c, err2 := a.client(id)
+	if err2 != nil {
+		return friendly(err2)
+	}
+	return friendly(fn(s, c))
+}
+
+func isPermanent(err error) bool {
+	if errors.Is(err, core.ErrReadOnly) || errors.Is(err, core.ErrNoDelete) || errors.Is(err, core.ErrNotFound) {
+		return true
+	}
+	m := strings.ToLower(err.Error())
+	for _, k := range []string{"no such file", "not found", "permission denied", "550", "553", "exists"} {
+		if strings.Contains(m, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func friendly(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, core.ErrNeedsSecret) {
+		return errors.New("NEED_PASSWORD")
+	}
+	m := err.Error()
+	if strings.Contains(m, "530") || strings.Contains(m, "unable to authenticate") {
+		return fmt.Errorf("NEED_PASSWORD: credenziali rifiutate (%s)", m)
+	}
+	return err
+}
+
+// Connect opens the site with a password typed by the user.
+func (a *App) Connect(id, password string, remember bool) (string, error) {
+	a.dropConn(id)
+	if password != "" {
+		if remember {
+			if err := core.SetPassword(id, password); err != nil {
+				return "", err
+			}
+		} else {
+			a.mu.Lock()
+			a.sessPass[id] = password
+			a.mu.Unlock()
+		}
+	}
+	var root string
+	err := a.withClient(id, func(s *core.Site, c core.Client) error {
+		root = core.ResolvePath(c, s, "")
+		_, err := c.List(root)
+		return err
+	})
+	return root, err
+}
+
+func (a *App) Disconnect(id string) { a.dropConn(id) }
+
+func (a *App) List(id, dir string) ([]core.Entry, error) {
+	var out []core.Entry
+	err := a.withClient(id, func(s *core.Site, c core.Client) error {
+		var err error
+		out, err = c.List(dir)
+		return err
+	})
+	if out == nil {
+		out = []core.Entry{}
+	}
+	return out, err
+}
+
+func (a *App) Mkdir(id, p string) error {
+	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Mkdir(p) })
+}
+
+func (a *App) NewFile(id, p string) error {
+	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Store(p, strings.NewReader("")) })
+}
+
+func (a *App) Rename(id, from, to string) error {
+	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Rename(from, to) })
+}
+
+func (a *App) Delete(id string, paths []string) error {
+	return a.withClient(id, func(s *core.Site, c core.Client) error {
+		for _, p := range paths {
+			if p == "/" || p == "" {
+				return errors.New("non posso eliminare la radice")
+			}
+			if err := core.RemoveAll(c, p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (a *App) Chmod(id, p, mode string) error {
+	var m uint32
+	if _, err := fmt.Sscanf(mode, "%o", &m); err != nil {
+		return errors.New("permessi non validi (es. 644)")
+	}
+	return a.withClient(id, func(s *core.Site, c core.Client) error { return c.Chmod(p, m) })
+}
+
+// ---------- transfers ----------
+
+func (a *App) Download(id string, remotes []string, localDir string) error {
+	s, err := a.site(id)
+	if err != nil {
+		return err
+	}
+	if localDir == "" {
+		localDir = core.LoadSettings().DownloadDir
+	}
+	for _, r := range remotes {
+		a.queue.Add(s, "download", localDir, r)
+	}
+	return nil
+}
+
+// DownloadTo asks for a destination folder first.
+func (a *App) DownloadTo(id string, remotes []string) error {
+	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Scarica in…", CanCreateDirectories: true})
+	if err != nil || dir == "" {
+		return nil
+	}
+	return a.Download(id, remotes, dir)
+}
+
+func (a *App) Upload(id string, locals []string, remoteDir string) error {
+	s, err := a.site(id)
+	if err != nil {
+		return err
+	}
+	for _, l := range locals {
+		a.queue.Add(s, "upload", l, path.Join(remoteDir, "/"))
+	}
+	return nil
+}
+
+// UploadPick opens a file chooser and queues the selection.
+func (a *App) UploadPick(id, remoteDir string, folders bool) error {
+	var picks []string
+	if folders {
+		d, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Carica cartella"})
+		if err != nil || d == "" {
+			return nil
+		}
+		picks = []string{d}
+	} else {
+		var err error
+		picks, err = runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: "Carica file"})
+		if err != nil || len(picks) == 0 {
+			return nil
+		}
+	}
+	return a.Upload(id, picks, remoteDir)
+}
+
+func (a *App) Jobs() []core.Job            { return a.queue.Jobs() }
+func (a *App) CancelJob(id string)         { a.queue.Cancel(id) }
+func (a *App) RetryJob(id string)          { a.queue.Retry(id) }
+func (a *App) ClearFinishedJobs()          { a.queue.ClearFinished() }
+func (a *App) RevealLocal(p string) error  { return exec.Command("open", "-R", p).Run() }
+
+// ---------- remote editing ----------
+
+func (a *App) Edit(id, remote string) (core.EditSession, error) {
+	if a.editor == nil {
+		return core.EditSession{}, errors.New("editor non disponibile")
+	}
+	s, err := a.editor.Open(id, remote)
+	return s, friendly(err)
+}
+
+func (a *App) EditSessions() []core.EditSession {
+	if a.editor == nil {
+		return []core.EditSession{}
+	}
+	return a.editor.Sessions()
+}
+
+func (a *App) CloseEdit(id string) {
+	if a.editor != nil {
+		a.editor.Close(id)
+	}
+}
+
+// ---------- settings ----------
+
+func (a *App) GetSettings() core.Settings { return core.LoadSettings() }
+
+func (a *App) SaveSettings(s core.Settings) error { return core.SaveSettings(s) }
+
+func (a *App) PickApp() string {
+	f, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Scegli l'editor", DefaultDirectory: "/Applications"})
+	if err != nil || f == "" {
+		return ""
+	}
+	return f
+}
+
+func (a *App) PickDir() string {
+	d, _ := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{CanCreateDirectories: true})
+	return d
+}
+
+func (a *App) PickKeyFile() string {
+	f, _ := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "Chiave privata", DefaultDirectory: os.Getenv("HOME") + "/.ssh", ShowHiddenFiles: true})
+	return f
+}

@@ -1,0 +1,256 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+type JobStatus string
+
+const (
+	JobQueued    JobStatus = "queued"
+	JobRunning   JobStatus = "running"
+	JobDone      JobStatus = "done"
+	JobFailed    JobStatus = "failed"
+	JobCancelled JobStatus = "cancelled"
+)
+
+type Job struct {
+	ID         string    `json:"id"`
+	SiteID     string    `json:"siteId"`
+	SiteName   string    `json:"siteName"`
+	Direction  string    `json:"direction"` // upload | download
+	Local      string    `json:"local"`
+	Remote     string    `json:"remote"`
+	Status     JobStatus `json:"status"`
+	Bytes      int64     `json:"bytes"`
+	Total      int64     `json:"total"`
+	Files      int       `json:"files"`
+	TotalFiles int       `json:"totalFiles"`
+	Current    string    `json:"current,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	Created    time.Time `json:"created"`
+	Finished   time.Time `json:"finished,omitempty"`
+
+	cancel context.CancelFunc
+}
+
+// Queue runs transfers with a fixed number of workers. Each worker keeps one
+// connection per site open while there is work.
+type Queue struct {
+	mu       sync.Mutex
+	jobs     []*Job
+	wake     chan struct{}
+	OnChange func(Job)
+	Password func(siteID string) string // optional session password provider
+}
+
+func NewQueue(workers int) *Queue {
+	q := &Queue{wake: make(chan struct{}, 1)}
+	for i := 0; i < workers; i++ {
+		go q.worker()
+	}
+	return q
+}
+
+func (q *Queue) Add(site *Site, direction, local, remote string) Job {
+	j := &Job{
+		ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Direction: direction,
+		Local: local, Remote: remote, Status: JobQueued, Created: time.Now(),
+	}
+	q.mu.Lock()
+	q.jobs = append(q.jobs, j)
+	snap := *j
+	q.mu.Unlock()
+	q.emit(snap)
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return snap
+}
+
+func (q *Queue) Jobs() []Job {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := make([]Job, len(q.jobs))
+	for i, j := range q.jobs {
+		out[i] = *j
+	}
+	return out
+}
+
+func (q *Queue) Cancel(id string) {
+	q.mu.Lock()
+	var snap *Job
+	for _, j := range q.jobs {
+		if j.ID == id {
+			if j.Status == JobQueued {
+				j.Status = JobCancelled
+				j.Finished = time.Now()
+				s := *j
+				snap = &s
+			} else if j.Status == JobRunning && j.cancel != nil {
+				j.cancel()
+			}
+		}
+	}
+	q.mu.Unlock()
+	if snap != nil {
+		q.emit(*snap)
+	}
+}
+
+func (q *Queue) Retry(id string) {
+	q.mu.Lock()
+	var snap *Job
+	for _, j := range q.jobs {
+		if j.ID == id && (j.Status == JobFailed || j.Status == JobCancelled) {
+			j.Status, j.Error, j.Bytes, j.Files = JobQueued, "", 0, 0
+			s := *j
+			snap = &s
+		}
+	}
+	q.mu.Unlock()
+	if snap != nil {
+		q.emit(*snap)
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// ClearFinished removes done/failed/cancelled jobs from the list.
+func (q *Queue) ClearFinished() {
+	q.mu.Lock()
+	out := q.jobs[:0]
+	for _, j := range q.jobs {
+		if j.Status == JobQueued || j.Status == JobRunning {
+			out = append(out, j)
+		}
+	}
+	q.jobs = out
+	q.mu.Unlock()
+}
+
+func (q *Queue) emit(j Job) {
+	if q.OnChange != nil {
+		q.OnChange(j)
+	}
+}
+
+func (q *Queue) next() *Job {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, j := range q.jobs {
+		if j.Status == JobQueued {
+			j.Status = JobRunning
+			return j
+		}
+	}
+	return nil
+}
+
+func (q *Queue) worker() {
+	conns := map[string]Client{}
+	closeAll := func() {
+		for k, c := range conns {
+			c.Close()
+			delete(conns, k)
+		}
+	}
+	for {
+		j := q.next()
+		if j == nil {
+			closeAll()
+			<-q.wake
+			continue
+		}
+		// there may be more queued work for idle workers
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+		q.run(j, conns)
+		// let other workers pick up queued work too
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (q *Queue) run(j *Job, conns map[string]Client) {
+	ctx, cancel := context.WithCancel(context.Background())
+	q.mu.Lock()
+	j.cancel = cancel
+	snap := *j
+	q.mu.Unlock()
+	q.emit(snap)
+
+	err := func() error {
+		st, err := LoadStore()
+		if err != nil {
+			return err
+		}
+		site, err := st.Find(j.SiteID)
+		if err != nil {
+			return err
+		}
+		c := conns[site.ID]
+		if c == nil {
+			pw := ""
+			if q.Password != nil {
+				pw = q.Password(site.ID)
+			}
+			c, err = Connect(site, pw)
+			if err != nil {
+				return err
+			}
+			conns[site.ID] = c
+		}
+		last := time.Time{}
+		prog := func(done, total int64, df, tf int, cur string) {
+			q.mu.Lock()
+			j.Bytes, j.Total, j.Files, j.TotalFiles, j.Current = done, total, df, tf, cur
+			s := *j
+			q.mu.Unlock()
+			if time.Since(last) > 150*time.Millisecond {
+				last = time.Now()
+				q.emit(s)
+			}
+		}
+		if j.Direction == "upload" {
+			err = Upload(ctx, c, j.Local, j.Remote, prog)
+		} else {
+			err = Download(ctx, c, j.Remote, j.Local, prog)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
+			// connection may be broken: drop it so the next job reconnects
+			c.Close()
+			delete(conns, site.ID)
+		}
+		return err
+	}()
+	cancel()
+
+	q.mu.Lock()
+	j.cancel = nil
+	j.Finished = time.Now()
+	j.Current = ""
+	switch {
+	case err == nil:
+		j.Status = JobDone
+	case errors.Is(err, context.Canceled):
+		j.Status = JobCancelled
+	default:
+		j.Status = JobFailed
+		j.Error = err.Error()
+	}
+	snap = *j
+	q.mu.Unlock()
+	q.emit(snap)
+}

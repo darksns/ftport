@@ -1,0 +1,591 @@
+// Command ponte is the scriptable side of Ponte: every command prints JSON
+// ({"ok":true,...} or {"ok":false,"error":"..."}) so tools and agents such as
+// Claude can drive it. Passwords live in the macOS Keychain and are never
+// printed.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"ponte/core"
+)
+
+const usage = `ponte — FTP/FTPS/SFTP client (JSON output)
+
+Sites (a <site> is its id, "Folder/Name", or a unique name):
+  ponte sites list [--folder F]
+  ponte sites show <site> [--with-notes]
+  ponte sites add --name N --host H [--protocol ftp|ftps|ftps-implicit|sftp] [--port P]
+                  [--user U] [--folder F] [--remote-path /x] [--local-path ~/x]
+                  [--auth password|key|agent|anonymous|ask] [--key-file ~/.ssh/id] [--password-stdin]
+  ponte sites set <site> key=value...   (name folder host port user protocol auth keyFile
+                                          remotePath localPath notes readOnly noDelete
+                                          insecureTLS disableEPSV)
+  ponte sites set-password <site>       (reads the password from stdin)
+  ponte sites rm <site>
+  ponte folders list | add <F> | mv <F> <G> | rm <F>
+  ponte import filezilla [--file PATH] [--folder PREFIX] [--dry-run]
+  ponte import transmit  [--file PATH] [--folder PREFIX] [--dry-run]
+
+Files (relative paths are resolved against the site's remote path or home):
+  ponte test  <site>
+  ponte ls    <site> [path] [--recursive] [--depth N]
+  ponte stat  <site> <path>
+  ponte cat   <site> <path>             (raw bytes to stdout)
+  ponte write <site> <path>             (raw bytes from stdin)
+  ponte get   <site> <remote> [local]   (files or folders)
+  ponte put   <site> <local> [remote]   (files or folders)
+  ponte mkdir <site> <path>
+  ponte mv    <site> <from> <to>
+  ponte rm    <site> <path> [--recursive]
+  ponte chmod <site> <mode> <path>      (SFTP only, e.g. 644)
+`
+
+type args struct {
+	pos   []string
+	flags map[string]string
+}
+
+var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true}
+
+func parse(in []string) args {
+	a := args{flags: map[string]string{}}
+	for i := 0; i < len(in); i++ {
+		s := in[i]
+		if s == "--" {
+			a.pos = append(a.pos, in[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(s, "-") && len(s) > 1 {
+			k := strings.TrimLeft(s, "-")
+			if eq := strings.IndexByte(k, '='); eq >= 0 {
+				a.flags[k[:eq]] = k[eq+1:]
+			} else if boolFlags[k] || i+1 >= len(in) {
+				a.flags[k] = "true"
+			} else {
+				a.flags[k] = in[i+1]
+				i++
+			}
+			continue
+		}
+		a.pos = append(a.pos, s)
+	}
+	return a
+}
+
+func (a args) has(k ...string) bool {
+	for _, x := range k {
+		if _, ok := a.flags[x]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func out(v map[string]interface{}) {
+	v["ok"] = true
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	enc.Encode(v)
+}
+
+func fail(err error) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	enc.Encode(map[string]interface{}{"ok": false, "error": err.Error()})
+	os.Exit(1)
+}
+
+func need(a args, n int, what string) {
+	if len(a.pos) < n {
+		fail(fmt.Errorf("usage: ponte %s", what))
+	}
+}
+
+type siteView struct {
+	core.Site
+	Path        string `json:"path"`
+	HasPassword bool   `json:"hasPassword"`
+}
+
+func view(s core.Site, withSecretCheck bool) siteView {
+	v := siteView{Site: s, Path: s.FullPath()}
+	if withSecretCheck {
+		v.HasPassword = core.HasPassword(s.ID)
+	}
+	return v
+}
+
+func findSite(ref string) *core.Site {
+	st, err := core.LoadStore()
+	if err != nil {
+		fail(err)
+	}
+	s, err := st.Find(ref)
+	if err != nil {
+		fail(err)
+	}
+	return s
+}
+
+func connect(ref string) (*core.Site, core.Client) {
+	s := findSite(ref)
+	c, err := core.Connect(s, os.Getenv("PONTE_PASSWORD"))
+	if err != nil {
+		fail(fmt.Errorf("connecting to %s: %w", s.FullPath(), err))
+	}
+	return s, c
+}
+
+func readSecret() string {
+	r := bufio.NewReader(os.Stdin)
+	line, err := r.ReadString('\n')
+	if err != nil && err != io.EOF {
+		fail(err)
+	}
+	return strings.TrimRight(line, "\r\n")
+}
+
+func setField(s *core.Site, k, v string) error {
+	b := func() bool { return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") }
+	switch strings.ToLower(k) {
+	case "name":
+		s.Name = v
+	case "folder":
+		s.Folder = v
+	case "host":
+		s.Host = v
+	case "port":
+		p, err := strconv.Atoi(v)
+		if err != nil {
+			return err
+		}
+		s.Port = p
+	case "user":
+		s.User = v
+	case "protocol":
+		s.Protocol = core.Protocol(v)
+	case "auth":
+		s.Auth = core.AuthType(v)
+	case "keyfile":
+		s.KeyFile = v
+	case "remotepath":
+		s.RemotePath = v
+	case "localpath":
+		s.LocalPath = v
+	case "notes":
+		s.Notes = v
+	case "readonly":
+		s.ReadOnly = b()
+	case "nodelete":
+		s.NoDelete = b()
+	case "insecuretls":
+		s.InsecureTLS = b()
+	case "disableepsv":
+		s.DisableEPSV = b()
+	default:
+		return fmt.Errorf("unknown field %q", k)
+	}
+	return nil
+}
+
+func validProto(p core.Protocol) bool {
+	switch p {
+	case core.ProtoFTP, core.ProtoFTPS, core.ProtoFTPSImplicit, core.ProtoSFTP:
+		return true
+	}
+	return false
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Print(usage)
+		return
+	}
+	cmd := os.Args[1]
+	a := parse(os.Args[2:])
+	if a.has("help", "h") || cmd == "help" || cmd == "--help" || cmd == "-h" {
+		fmt.Print(usage)
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	switch cmd {
+	case "sites":
+		sites(a)
+	case "folders":
+		folders(a)
+	case "import":
+		need(a, 1, "import filezilla|transmit")
+		var items []core.Imported
+		var skipped []string
+		var err error
+		prefix := a.flags["folder"]
+		switch a.pos[0] {
+		case "filezilla":
+			f := a.flags["file"]
+			if f == "" {
+				f = core.DefaultFileZillaPath()
+			}
+			items, skipped, err = core.ParseFileZilla(f, prefix)
+		case "transmit":
+			f := a.flags["file"]
+			if f == "" {
+				f = core.DefaultTransmitPath()
+			}
+			items, skipped, err = core.ParseTransmit(f, prefix)
+		default:
+			fail(fmt.Errorf("unknown source %q", a.pos[0]))
+		}
+		if err != nil {
+			fail(err)
+		}
+		if a.has("dry-run") {
+			folders := map[string]int{}
+			withPw := 0
+			for _, it := range items {
+				folders[it.Site.Folder]++
+				if it.Password != "" {
+					withPw++
+				}
+			}
+			out(map[string]interface{}{"dryRun": true, "sites": len(items), "withPassword": withPw, "folders": folders, "skipped": skipped})
+			return
+		}
+		res, err := core.ApplyImport(a.pos[0], items, skipped)
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"result": res})
+	case "test":
+		need(a, 1, "test <site>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		root := core.ResolvePath(c, s, "")
+		_, err := c.List(root)
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"site": s.FullPath(), "home": c.Home(), "root": root})
+	case "ls":
+		need(a, 1, "ls <site> [path]")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		p := ""
+		if len(a.pos) > 1 {
+			p = a.pos[1]
+		}
+		dir := core.ResolvePath(c, s, p)
+		depth := 1
+		if a.has("recursive", "r") {
+			depth = 50
+		}
+		if d, err := strconv.Atoi(a.flags["depth"]); err == nil {
+			depth = d
+		}
+		var all []core.Entry
+		var walk func(d string, lvl int) error
+		walk = func(d string, lvl int) error {
+			items, err := c.List(d)
+			if err != nil {
+				return err
+			}
+			all = append(all, items...)
+			if lvl < depth {
+				for _, it := range items {
+					if it.IsDir && !it.IsLink {
+						if err := walk(it.Path, lvl+1); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return nil
+		}
+		if err := walk(dir, 1); err != nil {
+			fail(err)
+		}
+		if all == nil {
+			all = []core.Entry{}
+		}
+		out(map[string]interface{}{"path": dir, "entries": all})
+	case "stat":
+		need(a, 2, "stat <site> <path>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		e, err := c.Stat(core.ResolvePath(c, s, a.pos[1]))
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"entry": e})
+	case "cat":
+		need(a, 2, "cat <site> <path>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		if err := c.Retrieve(core.ResolvePath(c, s, a.pos[1]), os.Stdout); err != nil {
+			fail(err)
+		}
+	case "write":
+		need(a, 2, "write <site> <path>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		p := core.ResolvePath(c, s, a.pos[1])
+		if err := c.Store(p, os.Stdin); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"path": p})
+	case "get":
+		need(a, 2, "get <site> <remote> [local]")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		remote := core.ResolvePath(c, s, a.pos[1])
+		local := "."
+		if len(a.pos) > 2 {
+			local = a.pos[2]
+		}
+		local, _ = filepath.Abs(local)
+		var bytes int64
+		var files int
+		err := core.Download(ctx, c, remote, local, func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"remote": remote, "local": local, "bytes": bytes, "files": files})
+	case "put":
+		need(a, 2, "put <site> <local> [remote]")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		local, _ := filepath.Abs(a.pos[1])
+		r := ""
+		if len(a.pos) > 2 {
+			r = a.pos[2]
+		}
+		remote := core.ResolvePath(c, s, r)
+		var bytes int64
+		var files int
+		err := core.Upload(ctx, c, local, remote, func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"local": local, "remote": remote, "bytes": bytes, "files": files})
+	case "mkdir":
+		need(a, 2, "mkdir <site> <path>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		p := core.ResolvePath(c, s, a.pos[1])
+		if err := core.MkdirAll(c, p); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"path": p})
+	case "mv":
+		need(a, 3, "mv <site> <from> <to>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		from, to := core.ResolvePath(c, s, a.pos[1]), core.ResolvePath(c, s, a.pos[2])
+		if e, err := c.Stat(to); err == nil && e.IsDir {
+			to = path.Join(to, path.Base(from))
+		}
+		if err := c.Rename(from, to); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"from": from, "to": to})
+	case "rm":
+		need(a, 2, "rm <site> <path> [--recursive]")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		p := core.ResolvePath(c, s, a.pos[1])
+		if p == "/" || p == core.ResolvePath(c, s, "") {
+			fail(fmt.Errorf("refusing to delete the site root %s", p))
+		}
+		e, err := c.Stat(p)
+		if err != nil {
+			fail(err)
+		}
+		if e.IsDir && !a.has("recursive", "r") {
+			fail(fmt.Errorf("%s is a directory: pass --recursive", p))
+		}
+		if err := core.RemoveAll(c, p); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"removed": p})
+	case "chmod":
+		need(a, 3, "chmod <site> <mode> <path>")
+		s, c := connect(a.pos[0])
+		defer c.Close()
+		m, err := strconv.ParseUint(a.pos[1], 8, 32)
+		if err != nil {
+			fail(fmt.Errorf("mode must be octal, e.g. 644"))
+		}
+		p := core.ResolvePath(c, s, a.pos[2])
+		if err := c.Chmod(p, uint32(m)); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"path": p, "mode": a.pos[1]})
+	default:
+		fail(fmt.Errorf("unknown command %q (run `ponte help`)", cmd))
+	}
+}
+
+func sites(a args) {
+	need(a, 1, "sites list|show|add|set|set-password|rm")
+	switch a.pos[0] {
+	case "list", "ls":
+		st, err := core.LoadStore()
+		if err != nil {
+			fail(err)
+		}
+		f := core.CleanFolder(a.flags["folder"])
+		list := []siteView{}
+		for _, s := range st.Sites {
+			if f != "" && s.Folder != f && !strings.HasPrefix(s.Folder, f+"/") {
+				continue
+			}
+			v := view(s, false)
+			v.Notes = "" // notes can be long / sensitive; use `sites show`
+			list = append(list, v)
+		}
+		out(map[string]interface{}{"folders": st.Folders, "sites": list})
+	case "show":
+		need(a, 2, "sites show <site>")
+		v := view(*findSite(a.pos[1]), true)
+		if !a.has("with-notes") {
+			v.Notes = "" // imported notes often contain credentials
+		}
+		out(map[string]interface{}{"site": v})
+	case "add":
+		s := core.Site{
+			Name: a.flags["name"], Host: a.flags["host"], User: a.flags["user"],
+			Folder: a.flags["folder"], RemotePath: a.flags["remote-path"], LocalPath: a.flags["local-path"],
+			KeyFile: a.flags["key-file"], Protocol: core.Protocol(a.flags["protocol"]), Auth: core.AuthType(a.flags["auth"]),
+		}
+		if s.Protocol == "" {
+			s.Protocol = core.ProtoSFTP
+		}
+		if !validProto(s.Protocol) {
+			fail(fmt.Errorf("invalid protocol %q", s.Protocol))
+		}
+		if s.Name == "" || s.Host == "" {
+			fail(fmt.Errorf("--name and --host are required"))
+		}
+		if p := a.flags["port"]; p != "" {
+			s.Port, _ = strconv.Atoi(p)
+		}
+		if s.KeyFile != "" && s.Auth == "" {
+			s.Auth = core.AuthKey
+		}
+		var saved core.Site
+		err := core.Update(func(st *core.Store) error {
+			saved = *st.Upsert(s)
+			return nil
+		})
+		if err != nil {
+			fail(err)
+		}
+		if a.has("password-stdin") {
+			if err := core.SetPassword(saved.ID, readSecret()); err != nil {
+				fail(err)
+			}
+		}
+		out(map[string]interface{}{"site": view(saved, true)})
+	case "set":
+		need(a, 3, "sites set <site> key=value...")
+		var saved core.Site
+		err := core.Update(func(st *core.Store) error {
+			s, err := st.Find(a.pos[1])
+			if err != nil {
+				return err
+			}
+			for _, kv := range a.pos[2:] {
+				i := strings.IndexByte(kv, '=')
+				if i < 0 {
+					return fmt.Errorf("expected key=value, got %q", kv)
+				}
+				if err := setField(s, kv[:i], kv[i+1:]); err != nil {
+					return err
+				}
+			}
+			if !validProto(s.Protocol) {
+				return fmt.Errorf("invalid protocol %q", s.Protocol)
+			}
+			saved = *s
+			return nil
+		})
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"site": view(saved, true)})
+	case "set-password":
+		need(a, 2, "sites set-password <site>")
+		s := findSite(a.pos[1])
+		if err := core.SetPassword(s.ID, readSecret()); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"site": s.FullPath()})
+	case "rm":
+		need(a, 2, "sites rm <site>")
+		var name string
+		err := core.Update(func(st *core.Store) error {
+			s, err := st.Find(a.pos[1])
+			if err != nil {
+				return err
+			}
+			name = s.FullPath()
+			st.Delete(s.ID)
+			return nil
+		})
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"removed": name})
+	default:
+		fail(fmt.Errorf("unknown sites command %q", a.pos[0]))
+	}
+}
+
+func folders(a args) {
+	need(a, 1, "folders list|add|mv|rm")
+	var err error
+	switch a.pos[0] {
+	case "list", "ls":
+		st, err := core.LoadStore()
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"folders": st.Folders})
+		return
+	case "add":
+		need(a, 2, "folders add <folder>")
+		err = core.Update(func(st *core.Store) error {
+			st.Folders = append(st.Folders, a.pos[1])
+			return nil
+		})
+	case "mv":
+		need(a, 3, "folders mv <from> <to>")
+		err = core.Update(func(st *core.Store) error {
+			st.RenameFolder(a.pos[1], a.pos[2])
+			return nil
+		})
+	case "rm":
+		need(a, 2, "folders rm <folder>")
+		err = core.Update(func(st *core.Store) error { return st.DeleteFolder(a.pos[1]) })
+	default:
+		fail(fmt.Errorf("unknown folders command %q", a.pos[0]))
+	}
+	if err != nil {
+		fail(err)
+	}
+	st, _ := core.LoadStore()
+	out(map[string]interface{}{"folders": st.Folders})
+}

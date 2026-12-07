@@ -1,0 +1,353 @@
+package core
+
+import (
+	"encoding/base64"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"howett.net/plist"
+)
+
+// Imported is a site found in another client, with its password if readable.
+type Imported struct {
+	Site     Site
+	Password string
+}
+
+type ImportResult struct {
+	Source        string   `json:"source"`
+	Added         int      `json:"added"`
+	Updated       int      `json:"updated"`
+	Skipped       []string `json:"skipped,omitempty"`
+	WithPassword  int      `json:"withPassword"`
+	MissingSecret int      `json:"missingPassword"`
+}
+
+func DefaultFileZillaPath() string {
+	return filepath.Join(os.Getenv("HOME"), ".config", "filezilla", "sitemanager.xml")
+}
+
+func DefaultTransmitPath() string {
+	return filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Transmit", "Connections.transmitstore")
+}
+
+// ---------------- FileZilla ----------------
+
+type fzServer struct {
+	Host     string `xml:"Host"`
+	Port     int    `xml:"Port"`
+	Protocol int    `xml:"Protocol"`
+	User     string `xml:"User"`
+	Pass     struct {
+		Encoding string `xml:"encoding,attr"`
+		Value    string `xml:",chardata"`
+	} `xml:"Pass"`
+	Logontype int    `xml:"Logontype"`
+	Keyfile   string `xml:"Keyfile"`
+	PasvMode  string `xml:"PasvMode"`
+	Name      string `xml:"Name"`
+	Comments  string `xml:"Comments"`
+	LocalDir  string `xml:"LocalDir"`
+	RemoteDir string `xml:"RemoteDir"`
+}
+
+func ParseFileZilla(file string, prefix string) ([]Imported, []string, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	dec := xml.NewDecoder(f)
+	var stack []string // folder names
+	var pending []bool // folder name not yet read
+	var out []Imported
+	var skipped []string
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "Folder":
+				stack = append(stack, "")
+				pending = append(pending, true)
+			case "Server":
+				var s fzServer
+				if err := dec.DecodeElement(&s, &t); err != nil {
+					return nil, nil, err
+				}
+				folder := CleanFolder(prefix + "/" + strings.Join(stack, "/"))
+				im, ok := fzToSite(s, folder)
+				if !ok {
+					skipped = append(skipped, folder+"/"+s.Name+" (unsupported protocol)")
+					continue
+				}
+				out = append(out, im)
+			}
+		case xml.CharData:
+			if n := len(stack); n > 0 && pending[n-1] {
+				if name := strings.TrimSpace(string(t)); name != "" {
+					stack[n-1] = strings.ReplaceAll(name, "/", "-")
+					pending[n-1] = false
+				}
+			}
+		case xml.EndElement:
+			if t.Name.Local == "Folder" && len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+				pending = pending[:len(pending)-1]
+			}
+		}
+	}
+	return out, skipped, nil
+}
+
+func fzToSite(s fzServer, folder string) (Imported, bool) {
+	site := Site{
+		Name:       s.Name,
+		Folder:     folder,
+		Host:       s.Host,
+		Port:       s.Port,
+		User:       s.User,
+		Auth:       AuthPassword,
+		Notes:      s.Comments,
+		LocalPath:  s.LocalDir,
+		RemotePath: fzRemoteDir(s.RemoteDir),
+	}
+	if site.Name == "" {
+		site.Name = s.Host
+	}
+	switch s.Protocol {
+	case 0, 6:
+		site.Protocol = ProtoFTP
+	case 1:
+		site.Protocol = ProtoSFTP
+	case 3:
+		site.Protocol = ProtoFTPSImplicit
+	case 4:
+		site.Protocol = ProtoFTPS
+	default:
+		return Imported{}, false
+	}
+	switch s.Logontype {
+	case 0:
+		site.Auth = AuthAnonymous
+	case 2, 3:
+		site.Auth = AuthAsk
+	case 5:
+		site.Auth = AuthKey
+		site.KeyFile = s.Keyfile
+	}
+	pass := ""
+	if s.Pass.Encoding == "base64" {
+		if b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s.Pass.Value)); err == nil {
+			pass = string(b)
+		}
+	} else if s.Pass.Encoding == "" {
+		pass = s.Pass.Value
+	}
+	site.ImportedFrom = "filezilla:" + site.FullPath()
+	return Imported{Site: site, Password: pass}, true
+}
+
+// fzRemoteDir decodes FileZilla's "1 0 4 home 3 www" path format.
+func fzRemoteDir(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// type SP prefixLen [SP prefix] then (len SP segment)*
+	rest := s
+	next := func() (int, bool) {
+		rest = strings.TrimLeft(rest, " ")
+		i := strings.IndexByte(rest, ' ')
+		if i < 0 {
+			i = len(rest)
+		}
+		n, err := strconv.Atoi(rest[:i])
+		if err != nil {
+			return 0, false
+		}
+		rest = rest[i:]
+		return n, true
+	}
+	if _, ok := next(); !ok { // server type
+		return ""
+	}
+	pl, ok := next()
+	if !ok {
+		return ""
+	}
+	if pl > 0 {
+		rest = strings.TrimPrefix(rest, " ")
+		if len(rest) < pl {
+			return ""
+		}
+		rest = rest[pl:]
+	}
+	segs := []string{}
+	for strings.TrimSpace(rest) != "" {
+		n, ok := next()
+		if !ok {
+			break
+		}
+		rest = strings.TrimPrefix(rest, " ")
+		if len(rest) < n {
+			break
+		}
+		segs = append(segs, rest[:n])
+		rest = rest[n:]
+	}
+	return "/" + strings.Join(segs, "/")
+}
+
+// ---------------- Transmit 5 ----------------
+
+func fourCC(v interface{}) string {
+	var n uint64
+	switch x := v.(type) {
+	case uint64:
+		n = x
+	case int64:
+		n = uint64(x)
+	default:
+		return ""
+	}
+	return strings.TrimSpace(string([]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}))
+}
+
+func ParseTransmit(file string, prefix string) ([]Imported, []string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, nil, err
+	}
+	var root map[string]interface{}
+	if _, err := plist.Unmarshal(data, &root); err != nil {
+		return nil, nil, err
+	}
+	objs, _ := root["$objects"].([]interface{})
+	deref := func(v interface{}) interface{} {
+		if u, ok := v.(plist.UID); ok && int(u) < len(objs) {
+			return objs[u]
+		}
+		return v
+	}
+	str := func(o map[string]interface{}, k string) string {
+		s, _ := deref(o[k]).(string)
+		if s == "$null" {
+			return ""
+		}
+		return s
+	}
+	className := func(o map[string]interface{}) string {
+		c, _ := deref(o["$class"]).(map[string]interface{})
+		n, _ := c["$classname"].(string)
+		return n
+	}
+	var folderOf func(v interface{}, depth int) string
+	folderOf = func(v interface{}, depth int) string {
+		g, ok := deref(v).(map[string]interface{})
+		if !ok || depth > 20 || className(g) != "TRConnectionGroup" {
+			return ""
+		}
+		name := str(g, "name")
+		parent := folderOf(g["parent"], depth+1)
+		if name == "GlobalSiteGroup" || name == "" {
+			return parent
+		}
+		return CleanFolder(parent + "/" + strings.ReplaceAll(name, "/", "-"))
+	}
+	var out []Imported
+	var skipped []string
+	for _, o := range objs {
+		m, ok := o.(map[string]interface{})
+		if !ok || className(m) != "TRConnectionItem" {
+			continue
+		}
+		name := str(m, "name")
+		proto := fourCC(deref(m["protocol"]))
+		site := Site{
+			Name:       name,
+			Folder:     CleanFolder(prefix + "/" + folderOf(m["parent"], 0)),
+			Host:       str(m, "address"),
+			User:       str(m, "username"),
+			RemotePath: str(m, "remotePath"),
+			LocalPath:  str(m, "localPath"),
+			Auth:       AuthPassword,
+		}
+		if p, ok := deref(m["port"]).(uint64); ok {
+			site.Port = int(p)
+		}
+		switch proto {
+		case "FTP":
+			site.Protocol = ProtoFTP
+		case "FTPS":
+			site.Protocol = ProtoFTPS
+		case "SFTP":
+			site.Protocol = ProtoSFTP
+			if k, ok := deref(m["privateKey"]).(map[string]interface{}); ok && k != nil {
+				site.Auth = AuthAgent
+			}
+		default:
+			skipped = append(skipped, fmt.Sprintf("%s (protocol %s not supported)", name, proto))
+			continue
+		}
+		if site.Name == "" {
+			site.Name = site.Host
+		}
+		site.ImportedFrom = "transmit:" + str(m, "identifier")
+		out = append(out, Imported{Site: site})
+	}
+	return out, skipped, nil
+}
+
+// ApplyImport merges imported sites into the store; re-importing updates
+// existing entries instead of duplicating them.
+func ApplyImport(source string, items []Imported, skipped []string) (ImportResult, error) {
+	res := ImportResult{Source: source, Skipped: skipped}
+	type pw struct{ id, pass string }
+	var pws []pw
+	err := Update(func(st *Store) error {
+		byKey := map[string]*Site{}
+		for i := range st.Sites {
+			if k := st.Sites[i].ImportedFrom; k != "" {
+				byKey[k] = &st.Sites[i]
+			}
+		}
+		for _, im := range items {
+			s := im.Site
+			if ex, ok := byKey[s.ImportedFrom]; ok {
+				s.ID = ex.ID
+				// keep local permission choices
+				s.ReadOnly, s.NoDelete, s.InsecureTLS = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS
+				res.Updated++
+			} else {
+				res.Added++
+			}
+			saved := st.Upsert(s)
+			if im.Password != "" {
+				pws = append(pws, pw{saved.ID, im.Password})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return res, err
+	}
+	for _, p := range pws {
+		if err := SetPassword(p.id, p.pass); err == nil {
+			res.WithPassword++
+		}
+	}
+	res.MissingSecret = len(items) - res.WithPassword
+	return res, nil
+}
