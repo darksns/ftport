@@ -177,7 +177,7 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 	}
 	var auths []ssh.AuthMethod
 	if s.KeyFile != "" {
-		kf := expandHome(s.KeyFile)
+		kf := ExpandHome(s.KeyFile)
 		data, err := os.ReadFile(kf)
 		if err != nil {
 			return nil, fmt.Errorf("reading key file: %w", err)
@@ -359,7 +359,12 @@ func (c *sftpClient) Close() error {
 	return c.ssh.Close()
 }
 
-func expandHome(p string) string {
+// ExpandHome turns a leading ~ into the home folder: paths typed as ~/x
+// would otherwise be relative to wherever the app or CLI runs.
+func ExpandHome(p string) string {
+	if p == "~" {
+		return os.Getenv("HOME")
+	}
 	if strings.HasPrefix(p, "~/") {
 		return filepath.Join(os.Getenv("HOME"), p[2:])
 	}

@@ -236,6 +236,11 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 			return err
 		}
 		c := conns[site.ID]
+		if c != nil && !Refresh(c, site) { // the site now points elsewhere
+			c.Close()
+			delete(conns, site.ID)
+			c = nil
+		}
 		if c == nil {
 			pw := ""
 			if q.Password != nil {

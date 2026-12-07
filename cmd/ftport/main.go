@@ -80,7 +80,19 @@ func parse(in []string) args {
 		if strings.HasPrefix(s, "-") && len(s) > 1 {
 			k := strings.TrimLeft(s, "-")
 			if eq := strings.IndexByte(k, '='); eq >= 0 {
-				a.flags[k[:eq]] = k[eq+1:]
+				name, v := k[:eq], k[eq+1:]
+				if boolFlags[name] {
+					// --yes=false must not count as --yes
+					switch strings.ToLower(v) {
+					case "true", "1", "yes":
+						v = "true"
+					case "false", "0", "no":
+						continue
+					default:
+						fail(fmt.Errorf("--%s takes no value (or true/false), got %q", name, v))
+					}
+				}
+				a.flags[name] = v
 			} else if boolFlags[k] || i+1 >= len(in) {
 				a.flags[k] = "true"
 			} else {
@@ -237,7 +249,7 @@ func setField(s *core.Site, k, v string) error {
 	case "remotepath":
 		s.RemotePath = v
 	case "localpath":
-		s.LocalPath = v
+		s.LocalPath = core.ExpandHome(v)
 	case "notes":
 		s.Notes = v
 	case "readonly":
@@ -426,7 +438,7 @@ func main() {
 		defer c.Close()
 		p := core.ResolvePath(c, s, a.pos[1])
 		var existing *core.Entry
-		if e, err := c.Stat(p); err == nil {
+		if e, err := core.Lstat(c, p); err == nil { // a symlink is written through, not replaced
 			existing = &e
 		}
 		if err := core.StoreFile(c, p, os.Stdin, opts(a).Atomic, existing); err != nil {

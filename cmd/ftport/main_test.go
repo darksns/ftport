@@ -48,3 +48,11 @@ func TestUnknownOptions(t *testing.T) {
 		t.Fatalf("help refused: %v", bad)
 	}
 }
+
+// --yes=false must not count as --yes.
+func TestBoolFlagValues(t *testing.T) {
+	a := parse([]string{"site", "l", "r", "--delete=false", "--yes=false", "--down=true"})
+	if a.has("delete") || a.has("yes") || !a.has("down") {
+		t.Fatalf("flags %v", a.flags)
+	}
+}

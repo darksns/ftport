@@ -37,10 +37,12 @@ func (o Opts) policy() Policy {
 }
 
 // DefaultSyncExcludes are skipped by folder sync unless the user changes them.
-var DefaultSyncExcludes = []string{".DS_Store", ".git", ".svn", "node_modules", "Thumbs.db", "*.ftport-part", ".*.ftport.part", ".*.ftport-old"}
+var DefaultSyncExcludes = []string{".DS_Store", ".git", ".svn", "node_modules", "Thumbs.db", "*.ftport-part", ".*.ftport-*", ".*.ftport.part"}
 
 func excluded(name string, pats []string) bool {
-	if name == ".DS_Store" || strings.HasSuffix(name, ".ftport-part") || strings.HasSuffix(name, ".ftport.part") || strings.HasSuffix(name, ".ftport-old") {
+	// FTPort's own temporary copies are always skipped, whatever the user
+	// chose to exclude
+	if name == ".DS_Store" || strings.HasSuffix(name, ".ftport-part") || isSideName(name) {
 		return true
 	}
 	for _, p := range pats {
@@ -135,7 +137,7 @@ func (d *dirCache) forget(p string) { delete(d.m, path.Dir(p)) }
 // read or set (FTP servers without UNIX.mode/STAT or SITE CHMOD) or the
 // target is a link, the file is overwritten in place instead.
 func StoreFile(c Client, remote string, r io.Reader, atomic bool, existing *Entry) error {
-	if g, ok := c.(*guarded); ok && g.site.ReadOnly {
+	if g, ok := c.(*guarded); ok && g.site().ReadOnly {
 		return ErrReadOnly // before keepableMode, which may send SITE CHMOD
 	}
 	if !atomic {
@@ -151,7 +153,7 @@ func StoreFile(c Client, remote string, r io.Reader, atomic bool, existing *Entr
 	}
 	// the temporary file is ours: clean it up even on no-delete sites
 	cleanup := func(tmp string) { unwrap(c).Remove(tmp) }
-	tmp := path.Join(path.Dir(remote), "."+path.Base(remote)+"."+NewID()[:6]+".ftport.part")
+	tmp := sideName(remote, "part")
 	if err := c.Store(tmp, r); err != nil {
 		cleanup(tmp)
 		return err
@@ -402,20 +404,24 @@ func PlanUpload(c Client, local, remote string, opts Opts) ([]Item, error) {
 		return items, nil
 	}
 	items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: filepath.Base(local)})
-	err = filepath.Walk(local, func(p string, fi os.FileInfo, err error) error {
+	root := local // Walk does not enter a root that is a symlink: walk its target
+	if r, err := filepath.EvalSymlinks(local); err == nil {
+		root = r
+	}
+	err = filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if p != local && excluded(fi.Name(), opts.Exclude) {
+		if p != root && excluded(fi.Name(), opts.Exclude) {
 			if fi.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, _ := filepath.Rel(local, p)
+		rel, _ := filepath.Rel(root, p)
 		rp := path.Join(remote, filepath.ToSlash(rel))
 		if fi.IsDir() {
-			if p != local {
+			if p != root {
 				if _, ok := dc.lookup(rp); !ok {
 					items = append(items, Item{Action: "mkdir-remote", Remote: rp, Rel: rel})
 				}

@@ -7,6 +7,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -71,14 +72,51 @@ func Connect(s *Site, override string) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &guarded{Client: c, site: s}, nil
+	return newGuarded(c, s), nil
 }
 
 // guarded enforces per-site permissions (read-only / no-delete) and drops
-// listed names that are not safe to use as a path component.
+// listed names that are not safe to use as a path component. The site can be
+// swapped while the connection is in use (Refresh), so it is held atomically.
 type guarded struct {
 	Client
-	site *Site
+	cur atomic.Pointer[Site]
+}
+
+func newGuarded(c Client, s *Site) *guarded {
+	g := &guarded{Client: c}
+	cp := *s
+	g.cur.Store(&cp)
+	return g
+}
+
+func (g *guarded) site() *Site { return g.cur.Load() }
+
+// connKey keeps the settings a connection was opened with: when one of them
+// changes, the connection belongs to another server or another trust
+// decision and cannot be reused.
+func connKey(s Site) Site {
+	return Site{ID: s.ID, Protocol: s.Protocol, Host: s.Host, Port: s.Port, User: s.User, Auth: s.Auth,
+		KeyFile: s.KeyFile, InsecureTLS: s.InsecureTLS, TrustedCert: s.TrustedCert, DisableEPSV: s.DisableEPSV,
+		TrustedHostKey: s.TrustedHostKey}
+}
+
+// Refresh brings a kept connection up to date with the site as it is saved
+// now. It returns false when the connection must be replaced (the site points
+// to another server or connects differently); otherwise the current
+// read-only / no-delete settings apply to the connection from now on, so a
+// site protected meanwhile (in the app or with the CLI) is protected at once.
+func Refresh(c Client, s *Site) bool {
+	g, ok := c.(*guarded)
+	if !ok {
+		return true
+	}
+	if connKey(*g.site()) != connKey(*s) {
+		return false
+	}
+	cp := *s
+	g.cur.Store(&cp)
+	return true
 }
 
 // safeName reports whether a name listed by a server can be joined to a
@@ -101,55 +139,55 @@ func (g *guarded) List(dir string) ([]Entry, error) {
 }
 
 func (g *guarded) Store(p string, r io.Reader) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
 	return g.Client.Store(p, r)
 }
 func (g *guarded) Mkdir(p string) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
 	return g.Client.Mkdir(p)
 }
 func (g *guarded) Rename(a, b string) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
 	return g.Client.Rename(a, b)
 }
 func (g *guarded) Replace(a, b string) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
 	return g.Client.Replace(a, b)
 }
 func (g *guarded) SetModTime(p string, t time.Time) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
 	return g.Client.SetModTime(p, t)
 }
 func (g *guarded) Chmod(p string, m uint32) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
 	return g.Client.Chmod(p, m)
 }
 func (g *guarded) Remove(p string) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
-	if g.site.NoDelete {
+	if g.site().NoDelete {
 		return ErrNoDelete
 	}
 	return g.Client.Remove(p)
 }
 func (g *guarded) RemoveDir(p string) error {
-	if g.site.ReadOnly {
+	if g.site().ReadOnly {
 		return ErrReadOnly
 	}
-	if g.site.NoDelete {
+	if g.site().NoDelete {
 		return ErrNoDelete
 	}
 	return g.Client.RemoveDir(p)
@@ -254,7 +292,7 @@ func removeEntry(c Client, e Entry) error {
 // old copy is deleted only once the new one is in place. first is the error
 // of the plain rename, returned when target cannot even be moved aside.
 func replaceAside(rename func(from, to string) error, remove func(string) error, tmp, target string, first error) error {
-	old := path.Join(path.Dir(target), "."+path.Base(target)+"."+NewID()[:6]+".ftport-old")
+	old := sideName(target, "old")
 	if err := rename(target, old); err != nil {
 		return first
 	}
@@ -266,6 +304,32 @@ func replaceAside(rename func(from, to string) error, remove func(string) error,
 	}
 	remove(old)
 	return nil
+}
+
+// sideName names a temporary ("part") or set-aside ("old") copy of target in
+// the same folder: hidden, with a random part nobody can guess, and with
+// target's extension kept last. A copy left behind (a dropped connection, a
+// delete the server refused) is then treated by the web server like target
+// itself: a .php runs instead of being served as text with its passwords,
+// and a .htaccess copy stays protected as .ht*.
+func sideName(target, kind string) string {
+	base := path.Base(target)
+	ext := path.Ext(base)
+	if ext == base { // ".htaccess": a hidden name, not an extension
+		ext = ""
+	}
+	stem := strings.TrimPrefix(strings.TrimSuffix(base, ext), ".")
+	return path.Join(path.Dir(target), "."+stem+".ftport-"+kind+"-"+NewID()+ext)
+}
+
+// isSideName reports whether name is a copy made by sideName, or by earlier
+// versions (".name.xxxxxx.ftport.part" / ".ftport-old").
+func isSideName(name string) bool {
+	if !strings.HasPrefix(name, ".") {
+		return false
+	}
+	return strings.Contains(name, ".ftport-part-") || strings.Contains(name, ".ftport-old-") ||
+		strings.HasSuffix(name, ".ftport.part") || strings.HasSuffix(name, ".ftport-old")
 }
 
 // Exists reports whether p exists. It looks for the exact name in the parent

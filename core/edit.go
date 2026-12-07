@@ -107,18 +107,21 @@ func editCacheDir() string {
 // set on the site the copy mirrors the remote tree there (relative to the
 // site's remote path) and is kept; otherwise it goes to the cache.
 func editLocalPath(site *Site, remote string) (string, bool) {
-	cache := filepath.Join(editCacheDir(), site.ID, filepath.FromSlash(remote))
-	if site.LocalPath == "" {
+	// cleaned as an absolute path: "../" in a typed relative path must not
+	// lead out of the cache (a copy there is deleted on close)
+	r := path.Clean("/" + remote)
+	cache := filepath.Join(editCacheDir(), site.ID, filepath.FromSlash(r))
+	local := ExpandHome(site.LocalPath)
+	if local == "" || !filepath.IsAbs(local) {
 		return cache, false
 	}
-	r := path.Clean("/" + remote)
 	if base := path.Clean("/" + site.RemotePath); base != "/" {
 		if r == base || !strings.HasPrefix(r, base+"/") {
 			return cache, false // outside the mapped tree
 		}
 		r = strings.TrimPrefix(r, base)
 	}
-	return filepath.Join(site.LocalPath, filepath.FromSlash(strings.TrimPrefix(r, "/"))), true
+	return filepath.Join(local, filepath.FromSlash(strings.TrimPrefix(r, "/"))), true
 }
 
 func (e *Editor) site(id string) (*Site, error) {
@@ -144,9 +147,12 @@ func (e *Editor) acquire(site *Site) (ec *editConn, reused bool, err error) {
 	}
 	e.mu.Lock()
 	if ec := e.conns[site.ID]; ec != nil {
-		take(ec)
-		e.mu.Unlock()
-		return ec, true, nil
+		if Refresh(ec.c, site) {
+			take(ec)
+			e.mu.Unlock()
+			return ec, true, nil
+		}
+		e.retire(site.ID, ec) // the site now points elsewhere
 	}
 	e.mu.Unlock()
 	pw := ""
@@ -164,9 +170,12 @@ func (e *Editor) acquire(site *Site) (ec *editConn, reused bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if ec := e.conns[site.ID]; ec != nil { // another upload connected meanwhile
-		go c.Close()
-		take(ec)
-		return ec, false, nil
+		if Refresh(ec.c, site) {
+			go c.Close()
+			take(ec)
+			return ec, false, nil
+		}
+		e.retire(site.ID, ec)
 	}
 	ec = &editConn{c: c, refs: 1}
 	e.conns[site.ID] = ec
@@ -211,14 +220,22 @@ func (e *Editor) DropConn(siteID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if ec := e.conns[siteID]; ec != nil {
+		e.retire(siteID, ec)
+	}
+}
+
+// retire stops reusing a kept connection; it is closed now if idle, or by
+// release when its last user is done. Callers hold e.mu.
+func (e *Editor) retire(siteID string, ec *editConn) {
+	if e.conns[siteID] == ec {
 		delete(e.conns, siteID)
-		ec.dead = true
-		if ec.idle != nil {
-			ec.idle.Stop()
-		}
-		if ec.refs == 0 {
-			go ec.c.Close()
-		}
+	}
+	ec.dead = true
+	if ec.idle != nil {
+		ec.idle.Stop()
+	}
+	if ec.refs == 0 {
+		go ec.c.Close()
 	}
 }
 
@@ -463,7 +480,8 @@ func (e *Editor) uploadOnce(local string) {
 			defer cancel()
 			var n int64
 			var existing *Entry
-			if e, err := c.Stat(remote); err == nil {
+			// Lstat: a symlink must be written through, not replaced
+			if e, err := Lstat(c, remote); err == nil {
 				existing = &e
 			}
 			return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}, int64(len(data))}, LoadSettings().AtomicUploads, existing)

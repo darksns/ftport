@@ -23,6 +23,9 @@ func TestEditLocalPath(t *testing.T) {
 		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/other/a.php", cache("/other/a.php"), false},
 		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/wwwx/a.php", cache("/wwwx/a.php"), false},
 		{Site{ID: "x", LocalPath: "/L", RemotePath: "/www"}, "/www/../etc/a", cache("/www/../etc/a"), false},
+		{Site{ID: "x"}, "../../../../../.zshrc", cache("/.zshrc"), false},               // typed relative path: stays in the cache
+		{Site{ID: "x", LocalPath: "rel/dir"}, "/www/a.php", cache("/www/a.php"), false}, // relative local folder: not used
+		{Site{ID: "x", LocalPath: "~/L"}, "/a.php", filepath.Join(os.Getenv("HOME"), "L", "a.php"), true},
 	}
 	for _, c := range cases {
 		got, keep := editLocalPath(&c.site, c.remote)

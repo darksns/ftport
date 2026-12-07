@@ -232,6 +232,7 @@ func (st *Store) Upsert(s Site) *Site {
 		s.Auth = AuthPassword
 	}
 	s.Folder = CleanFolder(s.Folder)
+	s.LocalPath = ExpandHome(strings.TrimSpace(s.LocalPath))
 	for i := range st.Sites {
 		if st.Sites[i].ID == s.ID {
 			ClearTrustIfMoved(st.Sites[i], &s)

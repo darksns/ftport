@@ -158,8 +158,10 @@ func (a *App) DuplicateSite(id string) (core.Site, error) {
 		return nil
 	})
 	if err == nil {
-		if pw, err := core.GetPassword(id); err == nil {
-			core.SetPassword(saved.ID, pw)
+		for _, suffix := range []string{"", ".passphrase"} { // password and SSH key passphrase
+			if pw, err := core.GetPassword(id + suffix); err == nil {
+				core.SetPassword(saved.ID+suffix, pw)
+			}
 		}
 	}
 	return saved, err
@@ -260,7 +262,10 @@ func (a *App) client(id string) (*core.Site, core.Client, error) {
 	pw := a.sessPass[id]
 	a.mu.Unlock()
 	if c != nil {
-		return s, c, nil
+		if core.Refresh(c, s) { // follows changes made with the CLI too
+			return s, c, nil
+		}
+		a.dropConn(id)
 	}
 	c, err = core.Connect(s, pw)
 	if err != nil {
@@ -269,8 +274,11 @@ func (a *App) client(id string) (*core.Site, core.Client, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if existing := a.conns[id]; existing != nil { // another call connected meanwhile
-		go c.Close()
-		return s, existing, nil
+		if core.Refresh(existing, s) {
+			go c.Close()
+			return s, existing, nil
+		}
+		go existing.Close()
 	}
 	a.conns[id] = c
 	return s, c, nil
@@ -431,10 +439,11 @@ func mustNotExist(c core.Client, p string) error {
 func (a *App) Delete(id string, paths []string) error {
 	return a.withClient(id, func(s *core.Site, c core.Client) error {
 		for _, p := range paths {
-			if p == "/" || p == "" {
+			// cleaned first: "/." or "//" is the root too
+			if p == "" || path.Clean(p) == "/" || path.Clean(p) == "." {
 				return errors.New("non posso eliminare la radice")
 			}
-			if err := core.RemoveAll(c, p); err != nil {
+			if err := core.RemoveAll(c, path.Clean(p)); err != nil {
 				return err
 			}
 		}
@@ -526,6 +535,9 @@ func (a *App) checkSync(r SyncRequest) error {
 	if r.Local == "" || r.Remote == "" {
 		return errors.New("indica la cartella locale e quella remota")
 	}
+	if !filepath.IsAbs(r.Local) {
+		return errors.New("indica il percorso completo della cartella locale (es. /Users/…/progetto)")
+	}
 	if r.Direction != "up" && r.Direction != "down" {
 		return errors.New("direzione non valida")
 	}
@@ -548,6 +560,7 @@ func (r SyncRequest) key() string {
 }
 
 func (a *App) SyncPlan(r SyncRequest) (core.SyncSummary, error) {
+	r.Local = core.ExpandHome(r.Local) // before key(): preview and start must match
 	if err := a.checkSync(r); err != nil {
 		return core.SyncSummary{}, err
 	}
@@ -568,6 +581,7 @@ func (a *App) SyncPlan(r SyncRequest) (core.SyncSummary, error) {
 // SyncStart queues a sync the user previewed with SyncPlan. With deletions it
 // deletes only what the preview showed.
 func (a *App) SyncStart(r SyncRequest) error {
+	r.Local = core.ExpandHome(r.Local)
 	if err := a.checkSync(r); err != nil {
 		return err
 	}
@@ -677,10 +691,7 @@ func (a *App) SetBackupFolder(id, dir string) error {
 			return err
 		}
 		x.BackupAsked = true
-		if dir = strings.TrimSpace(dir); dir != "" {
-			if strings.HasPrefix(dir, "~/") {
-				dir = filepath.Join(os.Getenv("HOME"), dir[2:])
-			}
+		if dir = core.ExpandHome(strings.TrimSpace(dir)); dir != "" {
 			x.LocalPath = dir
 		}
 		return nil

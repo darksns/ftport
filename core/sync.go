@@ -40,16 +40,41 @@ func Summarize(items []Item) SyncSummary {
 type tree struct {
 	files map[string]Entry // rel path → entry
 	dirs  map[string]bool
+	// links are symlinks the sync does not follow (all local ones, remote
+	// ones to folders): nothing is copied over them or inside them, and what
+	// sits at the same path on the other side is never deleted, since it is
+	// not missing, only not compared.
+	links map[string]bool
+}
+
+func newTree() tree {
+	return tree{files: map[string]Entry{}, dirs: map[string]bool{}, links: map[string]bool{}}
+}
+
+// under reports whether rel is one of the paths in set or lies inside one.
+func under(rel string, set map[string]bool) bool {
+	for d := rel; d != ""; d = parentRel(d) {
+		if set[d] {
+			return true
+		}
+	}
+	return false
 }
 
 func walkLocal(root string, ex []string) (tree, error) {
-	t := tree{files: map[string]Entry{}, dirs: map[string]bool{}}
+	t := newTree()
 	st, err := os.Stat(root)
 	if err != nil {
 		return t, err
 	}
 	if !st.IsDir() {
 		return t, fmt.Errorf("%s is not a folder", root)
+	}
+	// Walk does not enter a root that is a symlink (~/Sites/x -> elsewhere):
+	// the folder would look empty, and a sync with deletions would empty the
+	// server. Walk the folder it points to.
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		root = r
 	}
 	err = filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
@@ -66,7 +91,9 @@ func walkLocal(root string, ex []string) (tree, error) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		rel = filepath.ToSlash(rel)
-		if fi.IsDir() {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			t.links[rel] = true
+		} else if fi.IsDir() {
 			t.dirs[rel] = true
 		} else if fi.Mode().IsRegular() {
 			t.files[rel] = Entry{Name: fi.Name(), Path: p, Size: fi.Size(), ModTime: fi.ModTime()}
@@ -81,7 +108,7 @@ func walkLocal(root string, ex []string) (tree, error) {
 // permission) stops the plan, because an empty tree would mean "delete
 // everything" for a sync down with deletions.
 func walkRemote(c Client, root string, ex []string) (tree, bool, error) {
-	t := tree{files: map[string]Entry{}, dirs: map[string]bool{}}
+	t := newTree()
 	if e, err := c.Stat(root); errors.Is(err, ErrNotFound) {
 		return t, false, nil // does not exist yet
 	} else if err != nil {
@@ -102,6 +129,7 @@ func walkRemote(c Client, root string, ex []string) (tree, bool, error) {
 			r := path.Join(rel, e.Name)
 			if e.IsDir {
 				if e.IsLink {
+					t.links[r] = true
 					continue
 				}
 				t.dirs[r] = true
@@ -164,11 +192,14 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 			items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: "."})
 		}
 		for _, d := range sorted(lt.dirs) {
-			if !rt.dirs[d] {
+			if !rt.dirs[d] && !under(d, rt.links) {
 				items = append(items, Item{Action: "mkdir-remote", Remote: rp(d), Rel: d})
 			}
 		}
 		for _, rel := range sortedFiles(lt.files) {
+			if under(rel, rt.links) {
+				continue
+			}
 			l := lt.files[rel]
 			r, ok := rt.files[rel]
 			if do, why := needsTransfer(PolicyChanged, l.Size, l.ModTime, ok, r.Size, r.ModTime, exact); do {
@@ -182,12 +213,12 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		}
 		if del {
 			for _, rel := range sortedFiles(rt.files) {
-				if _, ok := lt.files[rel]; !ok && !underMissingDir(rel, lt.dirs, rt.dirs) {
+				if _, ok := lt.files[rel]; !ok && !underMissingDir(rel, lt.dirs, rt.dirs) && !under(rel, lt.links) {
 					items = append(items, Item{Action: "delete-remote", Rel: rel, Remote: rp(rel), Reason: "non esiste in locale"})
 				}
 			}
 			for _, d := range sorted(rt.dirs) {
-				if !lt.dirs[d] && lt.dirs[parentRel(d)] || (!lt.dirs[d] && parentRel(d) == "") {
+				if !lt.dirs[d] && (lt.dirs[parentRel(d)] || parentRel(d) == "") && !under(d, lt.links) {
 					items = append(items, Item{Action: "delete-remote", Rel: d + "/", Remote: rp(d), Reason: "cartella non esiste in locale"})
 				}
 			}
@@ -200,11 +231,14 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		items = append(items, Item{Action: "mkdir-local", Local: local, Rel: "."})
 	}
 	for _, d := range sorted(rt.dirs) {
-		if !lt.dirs[d] {
+		if !lt.dirs[d] && !under(d, lt.links) {
 			items = append(items, Item{Action: "mkdir-local", Local: lp(d), Rel: d})
 		}
 	}
 	for _, rel := range sortedFiles(rt.files) {
+		if under(rel, lt.links) {
+			continue // a download would replace the link with a plain file
+		}
 		r := rt.files[rel]
 		l, ok := lt.files[rel]
 		if do, why := needsTransfer(PolicyChanged, r.Size, r.ModTime, ok, l.Size, l.ModTime, true); do {
@@ -213,12 +247,12 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 	}
 	if del {
 		for _, rel := range sortedFiles(lt.files) {
-			if _, ok := rt.files[rel]; !ok && !underMissingDir(rel, rt.dirs, lt.dirs) {
+			if _, ok := rt.files[rel]; !ok && !underMissingDir(rel, rt.dirs, lt.dirs) && !under(rel, rt.links) {
 				items = append(items, Item{Action: "delete-local", Rel: rel, Local: lp(rel), Reason: "non esiste sul server"})
 			}
 		}
 		for _, d := range sorted(lt.dirs) {
-			if !rt.dirs[d] && (rt.dirs[parentRel(d)] || parentRel(d) == "") {
+			if !rt.dirs[d] && (rt.dirs[parentRel(d)] || parentRel(d) == "") && !under(d, rt.links) {
 				items = append(items, Item{Action: "delete-local", Rel: d + "/", Local: lp(d), Reason: "cartella non esiste sul server"})
 			}
 		}

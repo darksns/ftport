@@ -312,6 +312,27 @@ func ParseTransmit(file string, prefix string) ([]Imported, []string, error) {
 	return out, skipped, nil
 }
 
+// keepLocalChoices carries over to a re-imported site what was decided in
+// FTPort: permissions, trust, where it sits and its local folder (copies of
+// edited files go there), and the fields the other client left empty.
+func keepLocalChoices(ex Site, s *Site) {
+	s.ReadOnly, s.NoDelete, s.InsecureTLS, s.DisableEPSV = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS, ex.DisableEPSV
+	s.TrustedCert, s.TrustedHostKey, s.BackupAsked = ex.TrustedCert, ex.TrustedHostKey, ex.BackupAsked
+	s.Name, s.Folder = ex.Name, ex.Folder
+	if ex.LocalPath != "" {
+		s.LocalPath = ex.LocalPath
+	}
+	if s.RemotePath == "" {
+		s.RemotePath = ex.RemotePath
+	}
+	if s.Notes == "" {
+		s.Notes = ex.Notes
+	}
+	if s.KeyFile == "" {
+		s.KeyFile = ex.KeyFile
+	}
+}
+
 // ApplyImport merges imported sites into the store; re-importing updates
 // existing entries instead of duplicating them. check, when set, may refuse
 // the update of an existing site (the CLI applies its own limits with it);
@@ -324,19 +345,22 @@ func ApplyImport(source string, items []Imported, skipped []string, check func(o
 	var pws []pw
 	var drop []string
 	err := Update(func(st *Store) error {
-		byKey := map[string]*Site{}
-		for i := range st.Sites {
-			if k := st.Sites[i].ImportedFrom; k != "" {
-				byKey[k] = &st.Sites[i]
+		// by id, not by pointer: Upsert may grow st.Sites and move them
+		byKey := map[string]string{}
+		for _, s := range st.Sites {
+			if s.ImportedFrom != "" {
+				byKey[s.ImportedFrom] = s.ID
 			}
 		}
 		for _, im := range items {
 			s := im.Site
-			if ex, ok := byKey[s.ImportedFrom]; ok {
+			var ex *Site
+			if id, ok := byKey[s.ImportedFrom]; ok {
+				ex, _ = st.Find(id)
+			}
+			if ex != nil {
 				s.ID = ex.ID
-				// keep local permission choices
-				s.ReadOnly, s.NoDelete, s.InsecureTLS = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS
-				s.TrustedCert, s.TrustedHostKey, s.BackupAsked = ex.TrustedCert, ex.TrustedHostKey, ex.BackupAsked
+				keepLocalChoices(*ex, &s)
 				if check != nil {
 					if err := check(*ex, s); err != nil {
 						res.Skipped = append(res.Skipped, s.FullPath()+": "+err.Error())
@@ -351,6 +375,9 @@ func ApplyImport(source string, items []Imported, skipped []string, check func(o
 				res.Added++
 			}
 			saved := st.Upsert(s)
+			if s.ImportedFrom != "" {
+				byKey[s.ImportedFrom] = saved.ID // the same site twice in the file updates it
+			}
 			if im.Password != "" {
 				pws = append(pws, pw{saved.ID, im.Password})
 			}

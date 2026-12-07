@@ -136,7 +136,7 @@ func TestUnsafeNamesAreDropped(t *testing.T) {
 	fs.put("/dir/ok.txt", "fine")
 	fs.put("/escaped.txt", "evil")
 	fs.put("/b", "evil")
-	c := &guarded{Client: evilList{memClient{fs}}, site: &Site{}}
+	c := newGuarded(evilList{memClient{fs}}, &Site{})
 	dest := filepath.Join(t.TempDir(), "a", "b")
 	os.MkdirAll(dest, 0o755)
 	items, err := PlanDownload(c, "/dir", dest, Opts{})
@@ -288,7 +288,7 @@ func (r *renamer) rename(a, b string) error {
 	if _, ok := r.files[b]; ok {
 		return errors.New("553 exists")
 	}
-	if r.failTmp && strings.HasSuffix(a, ".part") || r.failOld && strings.HasSuffix(a, ".ftport-old") {
+	if r.failTmp && strings.HasSuffix(a, ".part") || r.failOld && strings.Contains(a, ".ftport-old-") {
 		return errors.New("451 local error")
 	}
 	r.files[b] = r.files[a]
@@ -343,7 +343,7 @@ func TestStoreFileReadOnlyWritesNothing(t *testing.T) {
 	fs := newMemFS()
 	fs.put("/w/a.php", "old")
 	calls := 0
-	c := &guarded{Client: chmodSpy{memFTP{memClient{fs}, true}, &calls}, site: &Site{ReadOnly: true}}
+	c := newGuarded(chmodSpy{memFTP{memClient{fs}, true}, &calls}, &Site{ReadOnly: true})
 	ex, _ := c.Stat("/w/a.php")
 	if err := StoreFile(c, "/w/a.php", strings.NewReader("new"), true, &ex); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("err = %v", err)
