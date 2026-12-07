@@ -63,7 +63,9 @@ function toast(msg, err = false) {
   $('.toasts').appendChild(t);
   setTimeout(() => t.remove(), err ? 6000 : 2600);
 }
-const errMsg = (e) => String(e?.message || e || 'Errore').replace(/^NEED_PASSWORD:?\s*/, '');
+const rawErr = (e) => String(e?.message ?? e ?? '').replace(/^Error:\s*/, '');
+const needsPassword = (e) => rawErr(e).startsWith('NEED_PASSWORD');
+const errMsg = (e) => rawErr(e).replace(/^NEED_PASSWORD:?\s*/, '') || 'Errore sconosciuto';
 
 // ---------------------------------------------------------------- layout
 document.querySelector('#app').innerHTML = `
@@ -300,9 +302,8 @@ async function openSite(id, password = '', remember = false) {
   } catch (e) {
     S.loading = false;
     renderFiles();
-    const m = String(e);
-    if (m.startsWith('NEED_PASSWORD')) {
-      passwordDialog(site, m.includes(':') ? errMsg(e) : '');
+    if (needsPassword(e)) {
+      passwordDialog(site, rawErr(e).includes(':') ? errMsg(e) : '');
     } else {
       renderFiles(errMsg(e));
     }
