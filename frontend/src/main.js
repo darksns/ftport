@@ -515,7 +515,11 @@ $('#files').addEventListener('click', (e) => {
     return renderFiles();
   }
   const tr = e.target.closest('tr.row');
-  if (!tr) { S.sel.clear(); renderFiles(); renderToolbar(); return; }
+  if (!tr) { S.sel.clear(); paintSelection(); renderToolbar(); return; }
+  if (e.detail >= 2 && !e.metaKey && !e.shiftKey) {
+    const en = S.entries.find((x) => x.path === tr.dataset.p);
+    if (en) return action('open', en);
+  }
   selectRow(tr.dataset.p, e);
 });
 
@@ -532,21 +536,20 @@ function selectRow(p, e) {
     S.sel = new Set([p]);
     S.anchor = p;
   }
-  renderFiles(); renderToolbar();
+  paintSelection(); renderToolbar();
 }
 
-$('#files').addEventListener('dblclick', (e) => {
-  const tr = e.target.closest('tr.row');
-  if (!tr) return;
-  const en = S.entries.find((x) => x.path === tr.dataset.p);
-  action('open', en);
-});
+// update highlight in place: re-rendering the table would break double-click
+function paintSelection() {
+  document.querySelectorAll('#files tr.row').forEach((tr) => tr.classList.toggle('sel', S.sel.has(tr.dataset.p)));
+}
+
 
 $('#files').addEventListener('contextmenu', (e) => {
   e.preventDefault();
   if (!S.site || !S.connected.has(S.site.id)) return;
   const tr = e.target.closest('tr.row');
-  if (tr && !S.sel.has(tr.dataset.p)) { S.sel = new Set([tr.dataset.p]); S.anchor = tr.dataset.p; renderFiles(); renderToolbar(); }
+  if (tr && !S.sel.has(tr.dataset.p)) { S.sel = new Set([tr.dataset.p]); S.anchor = tr.dataset.p; paintSelection(); renderToolbar(); }
   const sel = selected();
   const one = sel.length === 1 ? sel[0] : null;
   const ro = S.site.readOnly;
@@ -583,7 +586,7 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowUp' && e.metaKey) { e.preventDefault(); action('up'); }
   else if (e.key === 'ArrowDown' && e.metaKey) { e.preventDefault(); action('open'); }
   else if (e.key === 'r' && e.metaKey) { e.preventDefault(); refresh(); }
-  else if (e.key === 'a' && e.metaKey) { e.preventDefault(); S.sel = new Set(list.map((x) => x.path)); renderFiles(); renderToolbar(); }
+  else if (e.key === 'a' && e.metaKey) { e.preventDefault(); S.sel = new Set(list.map((x) => x.path)); paintSelection(); renderToolbar(); }
   else if (e.key === 'l' && e.metaKey) { e.preventDefault(); S.editingPath = true; renderToolbar(); }
   else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
