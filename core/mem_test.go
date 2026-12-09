@@ -263,6 +263,7 @@ func TestExists(t *testing.T) {
 func newTestEditor(t *testing.T, fs *memFS, site *Site) *Editor {
 	t.Helper()
 	t.Setenv("FTPORT_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir()) // the edit cache, not the user's
 	ed, err := NewEditor()
 	if err != nil {
 		t.Fatal(err)

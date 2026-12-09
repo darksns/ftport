@@ -145,7 +145,7 @@ function renderTree() {
 
 function siteRow(s, depth, showFolder = false) {
   const active = S.site?.id === s.id;
-  return `<div class="tree-row site ${active ? 'active' : ''}" draggable="true" data-site="${esc(s.id)}" style="padding-left:${20 + depth * 14}px" title="${esc((s.user ? s.user + '@' : '') + s.host)}">
+  return `<div class="tree-row site ${active ? 'active' : S.picked === s.id ? 'picked' : ''}" draggable="true" data-site="${esc(s.id)}" style="padding-left:${20 + depth * 14}px" title="${esc((s.user ? s.user + '@' : '') + s.host)}">
     <span class="ico">${icon('server')}</span><span class="label">${esc(showFolder ? s.path : s.name)}</span>
     ${tabFor(s.id) && S.connected.has(s.id) ? '<span class="dot"></span>' : ''}<span class="proto">${protoLabel(s.protocol)}</span></div>`;
 }
@@ -163,12 +163,19 @@ $('#tree').addEventListener('click', (e) => {
     localStorage.setItem('openFolders', JSON.stringify([...S.open]));
     return renderTree();
   }
+  // one click selects the site, a double click connects (Modifica… is in
+  // the context menu). The row is not re-rendered, or the second click of a
+  // double click would land on a new element.
   const s = e.target.closest('.site');
-  if (s) openSite(s.dataset.site);
+  if (s) {
+    S.picked = s.dataset.site;
+    $('#tree').querySelectorAll('.site.picked').forEach((r) => r.classList.remove('picked'));
+    if (!s.classList.contains('active')) s.classList.add('picked');
+  }
 });
 $('#tree').addEventListener('dblclick', (e) => {
   const s = e.target.closest('.site');
-  if (s) editSiteDialog(S.store.sites.find((x) => x.id === s.dataset.site));
+  if (s) openSite(s.dataset.site);
 });
 $('#tree').addEventListener('contextmenu', (e) => {
   e.preventDefault();
@@ -425,7 +432,7 @@ function renderTop() {
 function renderToolbar() {
   const s = S.site;
   const tb = $('#toolbar');
-  if (!s) { tb.innerHTML = '<div class="crumbs"><span class="muted">Scegli un sito dalla barra laterale</span></div>'; return; }
+  if (!s) { tb.innerHTML = '<div class="crumbs"><span class="muted">Fai doppio clic su un sito nella barra laterale</span></div>'; return; }
   const one = S.sel.size === 1 ? S.entries.find((e) => S.sel.has(e.path)) : null;
   let crumbs;
   if (S.editingPath) {
@@ -698,7 +705,7 @@ function renderFiles(error) {
   error = error ?? S.cur.error;
   const el = $('#files');
   if (!S.site) {
-    el.innerHTML = `<div class="empty"><h2>FTPort</h2>Seleziona un sito per collegarti, oppure aggiungine uno.
+    el.innerHTML = `<div class="empty"><h2>FTPort</h2>Fai doppio clic su un sito per collegarti, oppure aggiungine uno.
       <div class="btns"><button class="btn primary" data-e="new">Nuovo sito</button><button class="btn" data-e="fz">Importa da FileZilla</button><button class="btn" data-e="tr">Importa da Transmit</button></div></div>`;
     return;
   }
@@ -807,7 +814,7 @@ addEventListener('keydown', (e) => {
     if (e.key === 'w' && S.tabs.length) { e.preventDefault(); return closeTab(S.cur); }
     if (/^[1-9]$/.test(e.key) && S.tabs[+e.key - 1]) { e.preventDefault(); return activate(S.tabs[+e.key - 1]); }
   }
-  if (e.ctrlKey && e.key === 'Tab' && S.tabs.length > 1) {
+  if (e.ctrlKey && e.key === 'Tab' && S.tabs.length > 1 && !document.querySelector('.overlay')) {
     e.preventDefault();
     const i = S.tabs.indexOf(S.cur);
     return activate(S.tabs[(i + (e.shiftKey ? -1 : 1) + S.tabs.length) % S.tabs.length]);
@@ -1018,9 +1025,9 @@ function passwordDialog(site, reason) {
   dialog(`Password per ${site.name}`, `
     <p>${reason ? esc(reason) : `Nessuna password salvata per ${esc(site.user || '')}@${esc(site.host)}.`}</p>
     <input class="plain" type="password" id="pw" placeholder="Password">
-    <label style="display:flex;gap:6px;margin-top:10px;align-items:center"><input type="checkbox" id="rem" ${site.auth === 'ask' ? '' : 'checked'}> Salva nel Portachiavi</label>`, [
+    ${site.auth === 'ask' ? '' : '<label style="display:flex;gap:6px;margin-top:10px;align-items:center"><input type="checkbox" id="rem" checked> Salva nel Portachiavi</label>'}`, [
     { label: 'Annulla' },
-    { label: 'Connetti', cls: 'primary', fn: (o) => { openSite(site.id, $('#pw', o).value, $('#rem', o).checked, true); } },
+    { label: 'Connetti', cls: 'primary', fn: (o) => { openSite(site.id, $('#pw', o).value, !!$('#rem', o)?.checked, true); } },
   ]);
 }
 

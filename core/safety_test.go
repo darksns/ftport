@@ -301,15 +301,15 @@ func (r *renamer) remove(p string) error { delete(r.files, p); return nil }
 func TestReplaceAsideNeverLosesTheFile(t *testing.T) {
 	first := errors.New("553 exists")
 	r := &renamer{files: map[string]string{"/w/a.php": "old", "/w/.a.part": "new"}}
-	if err := replaceAside(r.rename, r.remove, "/w/.a.part", "/w/a.php", first); err != nil || r.files["/w/a.php"] != "new" || len(r.files) != 1 {
+	if err := replaceAside(r.rename, r.remove, func(string) bool { return false }, "/w/.a.part", "/w/a.php", first); err != nil || r.files["/w/a.php"] != "new" || len(r.files) != 1 {
 		t.Fatalf("plain case: %v %v", err, r.files)
 	}
 	r = &renamer{files: map[string]string{"/w/a.php": "old", "/w/.a.part": "new"}, failTmp: true}
-	if err := replaceAside(r.rename, r.remove, "/w/.a.part", "/w/a.php", first); err == nil || r.files["/w/a.php"] != "old" {
+	if err := replaceAside(r.rename, r.remove, func(string) bool { return false }, "/w/.a.part", "/w/a.php", first); err == nil || r.files["/w/a.php"] != "old" {
 		t.Fatalf("tmp rename fails: %v %v, want the original back", err, r.files)
 	}
 	r = &renamer{files: map[string]string{"/w/a.php": "old", "/w/.a.part": "new"}, failTmp: true, failOld: true}
-	err := replaceAside(r.rename, r.remove, "/w/.a.part", "/w/a.php", first)
+	err := replaceAside(r.rename, r.remove, func(string) bool { return false }, "/w/.a.part", "/w/a.php", first)
 	var kept string
 	for p, v := range r.files {
 		if v == "old" {
@@ -320,7 +320,7 @@ func TestReplaceAsideNeverLosesTheFile(t *testing.T) {
 		t.Fatalf("restore fails: %v %v, want the original's path in the error", err, r.files)
 	}
 	r = &renamer{files: map[string]string{"/w/.a.part": "new"}}
-	if err := replaceAside(r.rename, r.remove, "/w/.a.part", "/w/missing/a.php", first); err != first {
+	if err := replaceAside(r.rename, r.remove, func(string) bool { return false }, "/w/.a.part", "/w/missing/a.php", first); err != first {
 		t.Fatalf("target cannot be moved aside: %v, want the first error", err)
 	}
 }

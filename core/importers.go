@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"howett.net/plist"
 )
@@ -189,12 +190,25 @@ func fzRemoteDir(s string) string {
 	if !ok {
 		return ""
 	}
+	// lengths count characters, not bytes ("città" is 5)
+	take := func(n int) (string, bool) {
+		i := 0
+		for range n {
+			if i >= len(rest) {
+				return "", false
+			}
+			_, size := utf8.DecodeRuneInString(rest[i:])
+			i += size
+		}
+		seg := rest[:i]
+		rest = rest[i:]
+		return seg, true
+	}
 	if pl > 0 {
 		rest = strings.TrimPrefix(rest, " ")
-		if len(rest) < pl {
+		if _, ok := take(pl); !ok {
 			return ""
 		}
-		rest = rest[pl:]
 	}
 	segs := []string{}
 	for strings.TrimSpace(rest) != "" {
@@ -203,11 +217,11 @@ func fzRemoteDir(s string) string {
 			break
 		}
 		rest = strings.TrimPrefix(rest, " ")
-		if len(rest) < n {
+		seg, ok := take(n)
+		if !ok {
 			break
 		}
-		segs = append(segs, rest[:n])
-		rest = rest[n:]
+		segs = append(segs, seg)
 	}
 	return "/" + strings.Join(segs, "/")
 }
@@ -316,6 +330,15 @@ func ParseTransmit(file string, prefix string) ([]Imported, []string, error) {
 // FTPort: permissions, trust, where it sits and its local folder (copies of
 // edited files go there), and the fields the other client left empty.
 func keepLocalChoices(ex Site, s *Site) {
+	// what was made safer here stays: the other client's plain FTP does not
+	// replace FTPS or SFTP, and its password does not replace a key, the
+	// agent or "ask every time"
+	if s.Protocol == ProtoFTP && ex.Protocol != ProtoFTP {
+		s.Protocol, s.Port = ex.Protocol, ex.Port
+	}
+	if ex.Auth == AuthKey || ex.Auth == AuthAgent || ex.Auth == AuthAsk {
+		s.Auth = ex.Auth
+	}
 	s.ReadOnly, s.NoDelete, s.InsecureTLS, s.DisableEPSV = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS, ex.DisableEPSV
 	s.TrustedCert, s.TrustedHostKey, s.BackupAsked = ex.TrustedCert, ex.TrustedHostKey, ex.BackupAsked
 	s.Name, s.Folder = ex.Name, ex.Folder
@@ -378,7 +401,9 @@ func ApplyImport(source string, items []Imported, skipped []string, check func(o
 			if s.ImportedFrom != "" {
 				byKey[s.ImportedFrom] = saved.ID // the same site twice in the file updates it
 			}
-			if im.Password != "" {
+			if saved.Auth == AuthAsk {
+				drop = append(drop, saved.ID) // nothing stays saved
+			} else if im.Password != "" {
 				pws = append(pws, pw{saved.ID, im.Password})
 			}
 		}

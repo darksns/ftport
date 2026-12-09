@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Entry is a remote file or directory.
@@ -45,6 +46,7 @@ var (
 	ErrReadOnly    = errors.New("site is read-only")
 	ErrNoDelete    = errors.New("deleting is disabled for this site")
 	ErrNotFound    = errors.New("not found")
+	ErrIsDir       = errors.New("è una cartella: un file non può prenderne il posto")
 	ErrNeedsSecret = errors.New("password required: run `ftport sites set-password <site>`")
 )
 
@@ -52,6 +54,11 @@ var (
 // unless override is non-empty.
 func Connect(s *Site, override string) (Client, error) {
 	pass := override
+	if pass == "" && s.Auth == AuthAsk {
+		// "ask every time": a password left in the Keychain from before is
+		// not used
+		return nil, ErrNeedsSecret
+	}
 	if pass == "" && s.Auth != AuthKey && s.Auth != AuthAgent {
 		var err error
 		pass, err = GetPassword(s.ID)
@@ -95,6 +102,24 @@ func (g *guarded) site() *Site { return g.cur.Load() }
 // connKey keeps the settings a connection was opened with: when one of them
 // changes, the connection belongs to another server or another trust
 // decision and cannot be reused.
+// ServerOf names the account a site logs into: protocol, host, port and
+// user. Work started on one account (an open edit, a session password) must
+// not carry over when the site is changed to point at another.
+func ServerOf(s *Site) string {
+	port := s.Port
+	if port == 0 {
+		switch s.Protocol {
+		case ProtoSFTP:
+			port = 22
+		case ProtoFTPSImplicit:
+			port = 990
+		default:
+			port = 21
+		}
+	}
+	return fmt.Sprintf("%s|%s|%d|%s", s.Protocol, strings.ToLower(strings.TrimSuffix(s.Host, ".")), port, s.User)
+}
+
 func connKey(s Site) Site {
 	return Site{ID: s.ID, Protocol: s.Protocol, Host: s.Host, Port: s.Port, User: s.User, Auth: s.Auth,
 		KeyFile: s.KeyFile, InsecureTLS: s.InsecureTLS, TrustedCert: s.TrustedCert, DisableEPSV: s.DisableEPSV,
@@ -291,7 +316,12 @@ func removeEntry(c Client, e Entry) error {
 // take its place, so a failure never leaves the site without the file; the
 // old copy is deleted only once the new one is in place. first is the error
 // of the plain rename, returned when target cannot even be moved aside.
-func replaceAside(rename func(from, to string) error, remove func(string) error, tmp, target string, first error) error {
+func replaceAside(rename func(from, to string) error, remove func(string) error, isDir func(string) bool, tmp, target string, first error) error {
+	if isDir(target) {
+		// never move a folder aside to put a file in its place: the site
+		// would lose the folder, and remove may even delete it
+		return fmt.Errorf("%s: %w", target, ErrIsDir)
+	}
 	old := sideName(target, "old")
 	if err := rename(target, old); err != nil {
 		return first
@@ -313,13 +343,39 @@ func replaceAside(rename func(from, to string) error, remove func(string) error,
 // itself: a .php runs instead of being served as text with its passwords,
 // and a .htaccess copy stays protected as .ht*.
 func sideName(target, kind string) string {
-	base := path.Base(target)
+	return path.Join(path.Dir(target), sideBase(path.Base(target), kind))
+}
+
+// maxName is the longest file name most file systems accept, in bytes.
+const maxName = 255
+
+// sideBase is the name part of sideName. The stem is shortened when needed,
+// so a copy of a file with a very long name still fits in maxName.
+func sideBase(base, kind string) string {
 	ext := path.Ext(base)
-	if ext == base { // ".htaccess": a hidden name, not an extension
+	if ext == base || len(ext) > 32 { // ".htaccess", or not really an extension
 		ext = ""
 	}
 	stem := strings.TrimPrefix(strings.TrimSuffix(base, ext), ".")
-	return path.Join(path.Dir(target), "."+stem+".ftport-"+kind+"-"+NewID()+ext)
+	mid := ".ftport-" + kind + "-" + NewID()
+	if over := 1 + len(stem) + len(mid) + len(ext) - maxName; over > 0 {
+		stem = cutUTF8(stem, len(stem)-over)
+	}
+	return "." + stem + mid + ext
+}
+
+// cutUTF8 shortens s to at most n bytes without splitting a character.
+func cutUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // isSideName reports whether name is a copy made by sideName, or by earlier
@@ -332,9 +388,19 @@ func isSideName(name string) bool {
 		strings.HasSuffix(name, ".ftport.part") || strings.HasSuffix(name, ".ftport-old")
 }
 
-// Exists reports whether p exists. It looks for the exact name in the parent
-// listing, because Stat can match case-insensitively on some servers.
-func Exists(c Client, p string) (bool, error) {
+// Exists reports whether p exists, so that creating p would replace
+// something. The exact name in the parent listing counts, and so does a Stat
+// that finds p: some servers leave hidden files out of the listing (vsftpd),
+// and on case-insensitive servers (IIS) "Index.php" is the existing
+// "index.php".
+func Exists(c Client, p string) (bool, error) { return existsBesides(c, p, "") }
+
+// RenameTaken reports whether renaming from to to would replace something.
+// Changing only the case of a name on a case-insensitive server finds from
+// itself under the new name: that does not count.
+func RenameTaken(c Client, from, to string) (bool, error) { return existsBesides(c, to, from) }
+
+func existsBesides(c Client, p, self string) (bool, error) {
 	p = path.Clean(p)
 	if p == "/" {
 		return true, nil
@@ -347,6 +413,17 @@ func Exists(c Client, p string) (bool, error) {
 		if it.Name == path.Base(p) {
 			return true, nil
 		}
+	}
+	if self != "" {
+		self = path.Clean(self)
+		if path.Dir(self) == path.Dir(p) && strings.EqualFold(path.Base(self), path.Base(p)) {
+			return false, nil
+		}
+	}
+	if _, err := c.Stat(p); err == nil {
+		return true, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return false, err
 	}
 	return false, nil
 }

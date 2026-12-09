@@ -7,6 +7,9 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // SyncSummary counts what a sync plan would do.
@@ -61,9 +64,15 @@ func under(rel string, set map[string]bool) bool {
 	return false
 }
 
+// errNoLocalRoot is returned by walkLocal when the local folder is missing.
+var errNoLocalRoot = errors.New("la cartella locale non esiste")
+
 func walkLocal(root string, ex []string) (tree, error) {
 	t := newTree()
 	st, err := os.Stat(root)
+	if os.IsNotExist(err) {
+		return t, fmt.Errorf("%s: %w", root, errNoLocalRoot)
+	}
 	if err != nil {
 		return t, err
 	}
@@ -78,6 +87,12 @@ func walkLocal(root string, ex []string) (tree, error) {
 	}
 	err = filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
+			if p != root && os.IsNotExist(err) {
+				// deleted while we walk (an editor's swap file, a build):
+				// skip it and go on, a partial tree would leave the links
+				// after it unprotected
+				return nil
+			}
 			return err
 		}
 		if p == root {
@@ -137,6 +152,14 @@ func walkRemote(c Client, root string, ex []string) (tree, bool, error) {
 					return err
 				}
 			} else {
+				if e.IsLink {
+					// compare the file it points to: the listing gives the
+					// link's own size, the length of the path it points to,
+					// so the file would be copied again at every sync
+					if st, err := c.Stat(e.Path); err == nil {
+						e.Size, e.ModTime = st.Size, st.ModTime
+					}
+				}
 				t.files[r] = e
 			}
 		}
@@ -144,6 +167,60 @@ func walkRemote(c Client, root string, ex []string) (tree, bool, error) {
 	}
 	return t, true, walk(root, "")
 }
+
+// typeClash returns an error if some path is a file on one side and a folder
+// on the other. Copying would put a file in place of a folder (or the
+// opposite) and a deletion would then remove what was just copied.
+func typeClash(files map[string]Entry, dirs map[string]bool, otherFiles map[string]Entry, otherDirs map[string]bool, key func(string) string, skip func(string) bool) error {
+	of := map[string]bool{}
+	for rel := range otherFiles {
+		of[key(rel)] = true
+	}
+	od := map[string]bool{}
+	for rel := range otherDirs {
+		od[key(rel)] = true
+	}
+	var bad []string
+	for rel := range files {
+		if od[key(rel)] && !skip(rel) {
+			bad = append(bad, rel)
+		}
+	}
+	for rel := range dirs {
+		if of[key(rel)] && !skip(rel) {
+			bad = append(bad, rel)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	more := ""
+	if len(bad) > 3 {
+		more = fmt.Sprintf(" e altri %d", len(bad)-3)
+		bad = bad[:3]
+	}
+	return fmt.Errorf("%s%s: file da una parte e cartella dall'altra; rinomina o elimina uno dei due prima di sincronizzare", strings.Join(bad, ", "), more)
+}
+
+// existingAncestor returns p or its nearest parent that exists.
+func existingAncestor(p string) string {
+	for {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return p
+		}
+		p = parent
+	}
+}
+
+// foldName is the key under which a case-insensitive Mac volume stores rel:
+// "Images/Logo.PNG" and "images/logo.png" are the same file there, and so
+// are the composed and decomposed forms of "à".
+func foldName(rel string) string { return strings.ToLower(norm.NFC.String(rel)) }
 
 // PlanSync compares a local folder with a remote folder.
 // direction "up" makes remote like local, "down" makes local like remote.
@@ -154,7 +231,7 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		ex = DefaultSyncExcludes
 	}
 	lt, err := walkLocal(local, ex)
-	if err != nil && !(direction == "down" && os.IsNotExist(err)) {
+	if err != nil && !(direction == "down" && errors.Is(err, errNoLocalRoot)) {
 		return nil, err
 	}
 	rt, rexists, err := walkRemote(c, remote, ex)
@@ -187,6 +264,10 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 	rp := func(rel string) string { return path.Join(remote, rel) }
 
 	if direction == "up" {
+		same := func(rel string) string { return rel }
+		if err := typeClash(lt.files, lt.dirs, rt.files, rt.dirs, same, func(rel string) bool { return under(rel, rt.links) }); err != nil {
+			return nil, err
+		}
 		exact := ExactTimes(c)
 		if !rexists {
 			items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: "."})
@@ -226,33 +307,69 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		return items, nil
 	}
 
-	// down
+	// down. On a case-insensitive Mac volume names are compared as the
+	// volume does: after a rename on the server that only changes the case
+	// (Images/ → images/) the local copy is the same folder, not one to
+	// delete once the "new" one has been downloaded into it.
+	key := func(rel string) string { return rel }
+	if caseInsensitive(existingAncestor(local)) {
+		key = foldName
+	}
+	keys := func(m map[string]bool) map[string]bool {
+		out := map[string]bool{}
+		for k := range m {
+			out[key(k)] = true
+		}
+		return out
+	}
+	ldirs, rdirs, llinks, rlinks := keys(lt.dirs), keys(rt.dirs), keys(lt.links), keys(rt.links)
+	lfiles := map[string]string{} // key → local rel
+	for rel := range lt.files {
+		lfiles[key(rel)] = rel
+	}
+	rfiles := map[string]string{}
+	for _, rel := range sortedFiles(rt.files) {
+		if other, ok := rfiles[key(rel)]; ok {
+			return nil, fmt.Errorf("%s e %s sul server diventerebbero lo stesso file su questo Mac, che non distingue maiuscole e minuscole", other, rel)
+		}
+		rfiles[key(rel)] = rel
+	}
+	if err := typeClash(rt.files, rt.dirs, lt.files, lt.dirs, key, func(rel string) bool { return under(key(rel), llinks) }); err != nil {
+		return nil, err
+	}
 	if _, err := os.Stat(local); err != nil {
 		items = append(items, Item{Action: "mkdir-local", Local: local, Rel: "."})
 	}
 	for _, d := range sorted(rt.dirs) {
-		if !lt.dirs[d] && !under(d, lt.links) {
+		if !ldirs[key(d)] && !under(key(d), llinks) {
 			items = append(items, Item{Action: "mkdir-local", Local: lp(d), Rel: d})
 		}
 	}
 	for _, rel := range sortedFiles(rt.files) {
-		if under(rel, lt.links) {
+		if under(key(rel), llinks) {
 			continue // a download would replace the link with a plain file
 		}
 		r := rt.files[rel]
-		l, ok := lt.files[rel]
+		lrel, ok := lfiles[key(rel)]
+		l := lt.files[lrel]
 		if do, why := needsTransfer(PolicyChanged, r.Size, r.ModTime, ok, l.Size, l.ModTime, true); do {
-			items = append(items, Item{Action: "download", Rel: rel, Local: lp(rel), Remote: r.Path, Size: r.Size, Mod: r.ModTime, Reason: why})
+			it := Item{Action: "download", Rel: rel, Local: lp(rel), Remote: r.Path, Size: r.Size, Mod: r.ModTime, Reason: why}
+			if ok && path.Base(lrel) != path.Base(rel) {
+				it.renameFrom = lp(lrel) // take the server's case
+			}
+			items = append(items, it)
 		}
 	}
 	if del {
 		for _, rel := range sortedFiles(lt.files) {
-			if _, ok := rt.files[rel]; !ok && !underMissingDir(rel, rt.dirs, lt.dirs) && !under(rel, rt.links) {
+			k := key(rel)
+			if _, ok := rfiles[k]; !ok && !underMissingDir(k, rdirs, ldirs) && !under(k, rlinks) {
 				items = append(items, Item{Action: "delete-local", Rel: rel, Local: lp(rel), Reason: "non esiste sul server"})
 			}
 		}
 		for _, d := range sorted(lt.dirs) {
-			if !rt.dirs[d] && (rt.dirs[parentRel(d)] || parentRel(d) == "") && !under(d, rt.links) {
+			k := key(d)
+			if !rdirs[k] && (rdirs[parentRel(k)] || parentRel(k) == "") && !under(k, rlinks) {
 				items = append(items, Item{Action: "delete-local", Rel: d + "/", Local: lp(d), Reason: "cartella non esiste sul server"})
 			}
 		}

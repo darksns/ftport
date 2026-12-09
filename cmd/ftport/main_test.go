@@ -56,3 +56,51 @@ func TestBoolFlagValues(t *testing.T) {
 		t.Fatalf("flags %v", a.flags)
 	}
 }
+
+// "rm site .." must not delete the folder that holds the site.
+func TestHoldsRoot(t *testing.T) {
+	for _, c := range []struct {
+		p, root string
+		want    bool
+	}{
+		{"/", "/home/u/www", true},
+		{"/home/u", "/home/u/www", true},
+		{"/home/u/www", "/home/u/www", true},
+		{"/home/u/www/", "/home/u/www", true},
+		{"/home/u/www/old", "/home/u/www", false},
+		{"/home/u/www2", "/home/u/www", false},
+		{"/home/u/ww", "/home/u/www", false},
+		{"/tmp", "/", false},
+		{"/", "/", true},
+	} {
+		if got := holdsRoot(c.p, c.root); got != c.want {
+			t.Errorf("holdsRoot(%q, %q) = %v", c.p, c.root, got)
+		}
+	}
+}
+
+// readOnly=on, si, y protect the site; a value that is not on/off is an
+// error, never "false".
+func TestSetFieldBools(t *testing.T) {
+	for _, v := range []string{"on", "si", "sì", "y", "YES", "true", "1"} {
+		s := core.Site{}
+		if err := setField(&s, "readOnly", v); err != nil || !s.ReadOnly {
+			t.Errorf("%q: %v %v", v, s.ReadOnly, err)
+		}
+	}
+	for _, v := range []string{"off", "no", "false", "0"} {
+		s := core.Site{ReadOnly: true}
+		if err := setField(&s, "readOnly", v); err != nil || s.ReadOnly {
+			t.Errorf("%q: %v %v", v, s.ReadOnly, err)
+		}
+	}
+	for _, v := range []string{"vero", "", "ture"} {
+		s := core.Site{ReadOnly: true}
+		if err := setField(&s, "readOnly", v); err == nil {
+			t.Errorf("%q accepted (readOnly=%v)", v, s.ReadOnly)
+		}
+	}
+	if err := setField(&core.Site{}, "auth", "passwrod"); err == nil {
+		t.Error("unknown auth accepted")
+	}
+}

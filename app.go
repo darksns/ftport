@@ -26,13 +26,18 @@ type App struct {
 
 	mu       sync.Mutex
 	conns    map[string]core.Client // browsing connections, one per site
-	sessPass map[string]string      // passwords entered without "remember"
+	sessPass map[string]sessSecret  // passwords entered without "remember"
 	previews map[string][]string    // sync request → deletions shown in its preview
 }
 
 func NewApp() *App {
-	return &App{conns: map[string]core.Client{}, sessPass: map[string]string{}, previews: map[string][]string{}}
+	return &App{conns: map[string]core.Client{}, sessPass: map[string]sessSecret{}, previews: map[string][]string{}}
 }
+
+// sessSecret is a password typed for a site and the server it was typed
+// for (core.ServerOf): if the site is changed to point elsewhere, e.g. with
+// the CLI, it is not sent to the new server.
+type sessSecret struct{ pass, server string }
 
 // forgetSessionPassword drops a password typed without "remember": once a
 // password is saved in the Keychain, an old session one must not win over it.
@@ -43,9 +48,18 @@ func (a *App) forgetSessionPassword(id string) {
 }
 
 func (a *App) sessionPassword(id string) string {
+	s, err := a.site(id)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.sessPass[id]
+	sp, ok := a.sessPass[id]
+	if !ok {
+		return ""
+	}
+	if err != nil || core.ServerOf(s) != sp.server {
+		delete(a.sessPass, id)
+		return ""
+	}
+	return sp.pass
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -125,7 +139,10 @@ func (a *App) SaveSite(s core.Site, password string) (core.Site, error) {
 	if err != nil {
 		return s, err
 	}
-	if password != "" {
+	switch {
+	case saved.Auth == core.AuthAsk:
+		core.DeletePassword(saved.ID) // "ask every time": nothing stays saved
+	case password != "":
 		if err := core.SetPassword(saved.ID, password); err != nil {
 			return saved, err
 		}
@@ -257,9 +274,9 @@ func (a *App) client(id string) (*core.Site, core.Client, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	pw := a.sessionPassword(id)
 	a.mu.Lock()
 	c := a.conns[id]
-	pw := a.sessPass[id]
 	a.mu.Unlock()
 	if c != nil {
 		if core.Refresh(c, s) { // follows changes made with the CLI too
@@ -302,7 +319,7 @@ func (a *App) withClient(id string, fn func(*core.Site, core.Client) error) erro
 }
 
 func isPermanent(err error) bool {
-	if errors.Is(err, core.ErrReadOnly) || errors.Is(err, core.ErrNoDelete) || errors.Is(err, core.ErrNotFound) {
+	if errors.Is(err, core.ErrReadOnly) || errors.Is(err, core.ErrNoDelete) || errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrIsDir) {
 		return true
 	}
 	if strings.Contains(err.Error(), "CERT_UNTRUSTED") || strings.Contains(err.Error(), "HOSTKEY_UNTRUSTED") {
@@ -336,14 +353,18 @@ func friendly(err error) error {
 func (a *App) Connect(id, password string, remember bool) (string, error) {
 	a.dropConn(id)
 	if password != "" {
-		if remember {
+		s, err := a.site(id)
+		if err != nil {
+			return "", err
+		}
+		if remember && s.Auth != core.AuthAsk {
 			if err := core.SetPassword(id, password); err != nil {
 				return "", err
 			}
 			a.forgetSessionPassword(id)
 		} else {
 			a.mu.Lock()
-			a.sessPass[id] = password
+			a.sessPass[id] = sessSecret{password, core.ServerOf(s)}
 			a.mu.Unlock()
 		}
 	}
@@ -418,8 +439,12 @@ func (a *App) Rename(id, from, to string) error {
 		if path.Clean(from) == path.Clean(to) {
 			return nil
 		}
-		if err := mustNotExist(c, to); err != nil {
+		taken, err := core.RenameTaken(c, from, to)
+		if err != nil {
 			return err
+		}
+		if taken {
+			return fmt.Errorf("esiste già un elemento chiamato “%s”", path.Base(to))
 		}
 		return c.Rename(from, to)
 	})
@@ -499,8 +524,9 @@ func (a *App) Upload(id string, locals []string, remoteDir string, policy string
 func (a *App) UploadConflicts(id string, locals []string, remoteDir string) ([]string, error) {
 	var out []string
 	err := a.withClient(id, func(s *core.Site, c core.Client) error {
-		out = core.UploadConflicts(c, locals, remoteDir)
-		return nil
+		var err error
+		out, err = core.UploadConflicts(c, locals, remoteDir)
+		return err
 	})
 	return out, err
 }

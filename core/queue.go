@@ -266,7 +266,7 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 		opts := Opts{Policy: j.Policy, Atomic: LoadSettings().AtomicUploads}
 		switch j.Direction {
 		case "upload":
-			err = Upload(ctx, c, j.Local, j.Remote, opts, prog)
+			err = UploadInto(ctx, c, j.Local, j.Remote, opts, prog) // Remote is the destination folder
 		case "download": // Local is the destination folder
 			err = DownloadInto(ctx, c, j.Remote, j.Local, opts, prog)
 		case "sync-up", "sync-down":

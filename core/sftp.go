@@ -348,7 +348,8 @@ func (c *sftpClient) Replace(tmp, target string) error {
 	if err == nil {
 		return nil
 	}
-	return replaceAside(c.c.Rename, c.c.Remove, tmp, target, err)
+	isDir := func(p string) bool { st, err := c.c.Stat(p); return err == nil && st.IsDir() }
+	return replaceAside(c.c.Rename, c.c.Remove, isDir, tmp, target, err)
 }
 
 func (c *sftpClient) SetModTime(p string, t time.Time) error { return c.c.Chtimes(p, t, t) }

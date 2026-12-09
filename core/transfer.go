@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -112,20 +113,40 @@ type dirCache struct {
 
 func newDirCache(c Client) *dirCache { return &dirCache{c: c, m: map[string]map[string]Entry{}} }
 
-func (d *dirCache) lookup(p string) (Entry, bool) {
+// lookup finds p in the listing of its folder. A folder that cannot be
+// listed is an error, not an empty folder: taken as empty, every file in it
+// would look new and be replaced even with "skip existing", losing its
+// permissions too. Only a folder that does not exist is empty.
+func (d *dirCache) lookup(p string) (Entry, bool, error) {
 	dir := path.Dir(p)
 	items, ok := d.m[dir]
 	if !ok {
 		items = map[string]Entry{}
-		if list, err := d.c.List(dir); err == nil {
-			for _, e := range list {
-				items[e.Name] = e
-			}
+		list, err := listOrMissing(d.c, dir)
+		if err != nil {
+			return Entry{}, false, err
+		}
+		for _, e := range list {
+			items[e.Name] = e
 		}
 		d.m[dir] = items
 	}
 	e, ok := items[path.Base(p)]
-	return e, ok
+	return e, ok, nil
+}
+
+// listOrMissing lists dir, returning no entries if dir does not exist and the
+// error of the listing for any other failure (a dropped connection, a data
+// connection the server refused).
+func listOrMissing(c Client, dir string) ([]Entry, error) {
+	list, err := c.List(dir)
+	if err == nil {
+		return list, nil
+	}
+	if _, serr := c.Stat(dir); errors.Is(serr, ErrNotFound) {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("%s: %w", dir, err)
 }
 
 func (d *dirCache) forget(p string) { delete(d.m, path.Dir(p)) }
@@ -139,6 +160,10 @@ func (d *dirCache) forget(p string) { delete(d.m, path.Dir(p)) }
 func StoreFile(c Client, remote string, r io.Reader, atomic bool, existing *Entry) error {
 	if g, ok := c.(*guarded); ok && g.site().ReadOnly {
 		return ErrReadOnly // before keepableMode, which may send SITE CHMOD
+	}
+	if existing != nil && existing.IsDir {
+		// a file never takes the place of a folder (or of a link to one)
+		return fmt.Errorf("%s: %w", remote, ErrIsDir)
 	}
 	if !atomic {
 		return c.Store(remote, r)
@@ -272,6 +297,10 @@ type Item struct {
 	Mod    time.Time `json:"-"`
 	Reason string    `json:"reason,omitempty"`
 	exists *Entry
+	// renameFrom is the local copy under another case ("Logo.PNG" for
+	// "logo.png" on a case-insensitive Mac volume): renamed before the
+	// download, which would otherwise keep the old name
+	renameFrom string
 }
 
 // Run executes items in order.
@@ -336,9 +365,15 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 			if err = os.MkdirAll(filepath.Dir(it.Local), 0o755); err != nil {
 				break
 			}
-			tmp := it.Local + ".ftport-part"
+			if it.renameFrom != "" {
+				os.Rename(it.renameFrom, it.Local) // best effort: only the case changes
+			}
+			// a temporary name of its own: two downloads of files with the
+			// same name into one folder (production and staging) must not
+			// write into the same file
+			tmp := filepath.Join(filepath.Dir(it.Local), sideBase(filepath.Base(it.Local), "part"))
 			var out *os.File
-			out, err = os.Create(tmp)
+			out, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 			if err != nil {
 				break
 			}
@@ -376,21 +411,33 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 // PlanUpload lists what uploading local (file or folder) into remote does.
 // If remote is an existing directory the item is placed inside it.
 func PlanUpload(c Client, local, remote string, opts Opts) ([]Item, error) {
+	if e, err := c.Stat(remote); err == nil && e.IsDir {
+		remote = path.Join(remote, filepath.Base(local))
+	}
+	return planUploadTo(c, local, remote, opts)
+}
+
+// planUploadTo lists what uploading local as target (its full remote path)
+// does.
+func planUploadTo(c Client, local, remote string, opts Opts) ([]Item, error) {
 	st, err := os.Stat(local)
 	if err != nil {
 		return nil, err
 	}
-	if e, err := c.Stat(remote); err == nil && e.IsDir {
-		remote = path.Join(remote, filepath.Base(local))
-	}
 	dc := newDirCache(c)
 	exact := ExactTimes(c)
 	var items []Item
-	add := func(lp, rp, rel string, fi os.FileInfo) {
-		ex, ok := dc.lookup(rp)
+	add := func(lp, rp, rel string, fi os.FileInfo) error {
+		ex, ok, err := dc.lookup(rp)
+		if err != nil {
+			return err
+		}
+		if ok && ex.IsDir {
+			return fmt.Errorf("%s: %w", rp, ErrIsDir)
+		}
 		do, why := needsTransfer(opts.policy(), fi.Size(), fi.ModTime(), ok, ex.Size, ex.ModTime, exact)
 		if !do {
-			return
+			return nil
 		}
 		it := Item{Action: "upload", Rel: rel, Local: lp, Remote: rp, Size: fi.Size(), Mod: fi.ModTime(), Reason: why}
 		if ok {
@@ -398,9 +445,12 @@ func PlanUpload(c Client, local, remote string, opts Opts) ([]Item, error) {
 			it.exists = &e
 		}
 		items = append(items, it)
+		return nil
 	}
 	if !st.IsDir() {
-		add(local, remote, filepath.Base(local), st)
+		if err := add(local, remote, filepath.Base(local), st); err != nil {
+			return nil, err
+		}
 		return items, nil
 	}
 	items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: filepath.Base(local)})
@@ -422,12 +472,14 @@ func PlanUpload(c Client, local, remote string, opts Opts) ([]Item, error) {
 		rp := path.Join(remote, filepath.ToSlash(rel))
 		if fi.IsDir() {
 			if p != root {
-				if _, ok := dc.lookup(rp); !ok {
+				if _, ok, err := dc.lookup(rp); err != nil {
+					return err
+				} else if !ok {
 					items = append(items, Item{Action: "mkdir-remote", Remote: rp, Rel: rel})
 				}
 			}
 		} else if fi.Mode().IsRegular() {
-			add(p, rp, rel, fi)
+			return add(p, rp, rel, fi)
 		}
 		return nil
 	})
@@ -492,6 +544,21 @@ func PlanDownload(c Client, remote, local string, opts Opts) ([]Item, error) {
 	return items, walk(e.Path, local, e.Name)
 }
 
+// UploadInto copies a local file or folder inside the remote folder dir,
+// creating it if needed. Upload alone would take a missing dir (renamed or
+// deleted while the job waited in the queue) as the name of the copy: every
+// file queued for that folder would become one file called like the folder.
+func UploadInto(ctx context.Context, c Client, local, dir string, opts Opts, prog Progress) error {
+	if err := MkdirAll(c, dir); err != nil {
+		return err
+	}
+	items, err := planUploadTo(c, local, path.Join(dir, filepath.Base(local)), opts)
+	if err != nil {
+		return err
+	}
+	return Run(ctx, c, items, opts, prog)
+}
+
 // Download copies a remote file or folder to local.
 func Download(ctx context.Context, c Client, remote, local string, opts Opts, prog Progress) error {
 	items, err := PlanDownload(c, remote, local, opts)
@@ -523,11 +590,13 @@ func Upload(ctx context.Context, c Client, local, remote string, opts Opts, prog
 }
 
 // UploadConflicts returns the names of locals that already exist in remoteDir.
-func UploadConflicts(c Client, locals []string, remoteDir string) []string {
+// A listing that fails is an error: reporting "no conflicts" would let the
+// upload replace existing files without asking.
+func UploadConflicts(c Client, locals []string, remoteDir string) ([]string, error) {
 	out := []string{}
-	list, err := c.List(remoteDir)
+	list, err := listOrMissing(c, remoteDir)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	names := map[string]bool{}
 	for _, e := range list {
@@ -538,7 +607,7 @@ func UploadConflicts(c Client, locals []string, remoteDir string) []string {
 			out = append(out, filepath.Base(l))
 		}
 	}
-	return out
+	return out, nil
 }
 
 // DownloadConflicts returns the names of remotes that already exist in localDir.

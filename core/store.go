@@ -194,14 +194,19 @@ func (st *Store) Find(ref string) (*Site, error) {
 			return &st.Sites[i], nil
 		}
 	}
-	var matches []*Site
+	var matches, full []*Site
 	for i := range st.Sites {
 		if strings.EqualFold(st.Sites[i].FullPath(), ref) {
-			return &st.Sites[i], nil
+			full = append(full, &st.Sites[i])
 		}
 		if strings.EqualFold(st.Sites[i].Name, ref) {
 			matches = append(matches, &st.Sites[i])
 		}
+	}
+	if len(full) > 0 {
+		// "Folder/Name" wins over a bare name, but two sites with the same
+		// one (an import of the same server twice) are as ambiguous
+		matches = full
 	}
 	if len(matches) == 1 {
 		return matches[0], nil

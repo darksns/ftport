@@ -22,6 +22,9 @@ type ftpClient struct {
 	conn    *ftp.ServerConn
 	home    string
 	chmodOK int // SITE CHMOD: 0 not tried yet, 1 works, -1 does not
+	// plainList is set when the server does not understand "LIST -a",
+	// used without MLSD to see hidden files (.htaccess, .env)
+	plainList bool
 }
 
 // control returns the library's control connection. jlaffaye/ftp has no
@@ -167,7 +170,7 @@ func toEntry(dir string, e *ftp.Entry) Entry {
 func (c *ftpClient) List(dir string) ([]Entry, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	list, err := c.conn.List(dir)
+	list, err := c.list(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +187,49 @@ func (c *ftpClient) List(dir string) ([]Entry, error) {
 	}
 	sortEntries(out)
 	return out, nil
+}
+
+// list reads dir. MLSD lists every file; without it LIST is sent with -a,
+// since servers such as vsftpd leave out names starting with a dot: an
+// unlisted .htaccess would look missing, and a new file, a sync or a rename
+// would then replace it. A server that does not understand -a answers with
+// an error or with nothing at all; plain LIST is used from then on. The
+// library's own option for -a would give up MLSD, so the flag goes in the
+// path. Callers hold c.mu.
+func (c *ftpClient) list(dir string) ([]*ftp.Entry, error) {
+	if c.conn.IsTimePreciseInList() || c.plainList || strings.HasPrefix(dir, "-") {
+		return c.conn.List(dir)
+	}
+	list, err := c.conn.List(strings.TrimSpace("-a " + dir))
+	var te *textproto.Error
+	if err != nil && !(errors.As(err, &te) && te.Code >= 500) {
+		return nil, err // a connection problem, not the option
+	}
+	if err == nil && len(dotless(list)) > 0 {
+		return list, nil
+	}
+	plain, perr := c.conn.List(dir)
+	if perr != nil {
+		if err != nil {
+			return nil, perr
+		}
+		return list, nil // empty with -a, unreadable without: keep -a
+	}
+	if err != nil || len(dotless(plain)) > 0 {
+		c.plainList = true
+	}
+	return plain, nil
+}
+
+// dotless leaves out the "." and ".." entries of a listing.
+func dotless(list []*ftp.Entry) []*ftp.Entry {
+	out := list[:0:0]
+	for _, e := range list {
+		if e.Name != "." && e.Name != ".." {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // linkIsDir reports whether a symlink listed by LIST points to a folder: it
@@ -206,12 +252,16 @@ func (c *ftpClient) Stat(p string) (Entry, error) {
 	}
 	c.mu.Lock()
 	e, err := c.conn.GetEntry(p)
-	c.mu.Unlock()
 	if err == nil && e != nil {
 		en := toEntry(path.Dir(p), e)
 		en.Name, en.Path = path.Base(p), p
+		if en.IsLink {
+			c.follow(&en)
+		}
+		c.mu.Unlock()
 		return en, nil
 	}
+	c.mu.Unlock()
 	// Fallback for servers without MLST: list the parent.
 	items, lerr := c.List(path.Dir(p))
 	if lerr != nil {
@@ -221,12 +271,50 @@ func (c *ftpClient) Stat(p string) (Entry, error) {
 		}
 		return Entry{}, lerr
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, it := range items {
 		if it.Name == path.Base(p) {
+			if it.IsLink {
+				c.follow(&it)
+			}
 			return it, nil
 		}
 	}
+	// not listed: a hidden file of a server that does not list them, found
+	// by asking for its size, or a hidden folder we can change into
+	en := Entry{Name: path.Base(p), Path: p}
+	if size, err := c.conn.FileSize(p); err == nil {
+		en.Size = size
+		if c.conn.IsGetTimeSupported() {
+			en.ModTime, _ = c.conn.GetTime(p)
+		}
+		return en, nil
+	}
+	if c.linkIsDir(p) {
+		en.IsDir = true
+		return en, nil
+	}
 	return Entry{}, fmt.Errorf("%s: %w", p, ErrNotFound)
+}
+
+// follow describes what the link e points to, as Stat does on SFTP: a folder
+// if we can change into it, else the size and date of the file, which SIZE
+// and MDTM read through the link (listings give the link's own, the length
+// of the path it points to). Callers hold c.mu.
+func (c *ftpClient) follow(e *Entry) {
+	if e.IsDir || c.linkIsDir(e.Path) {
+		e.IsDir = true
+		return
+	}
+	if size, err := c.conn.FileSize(e.Path); err == nil {
+		e.Size = size
+	}
+	if c.conn.IsGetTimeSupported() {
+		if t, err := c.conn.GetTime(e.Path); err == nil {
+			e.ModTime = t
+		}
+	}
 }
 
 func (c *ftpClient) Retrieve(p string, w io.Writer) error {
@@ -278,7 +366,7 @@ func (c *ftpClient) Replace(tmp, target string) error {
 		return nil
 	}
 	// some servers refuse to rename over an existing file
-	return replaceAside(c.conn.Rename, c.conn.Delete, tmp, target, err)
+	return replaceAside(c.conn.Rename, c.conn.Delete, c.linkIsDir, tmp, target, err)
 }
 
 func (c *ftpClient) SetModTime(p string, t time.Time) error {

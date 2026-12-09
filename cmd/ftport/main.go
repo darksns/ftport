@@ -223,8 +223,39 @@ func readSecret() string {
 	return strings.TrimRight(line, "\r\n")
 }
 
+// holdsRoot reports whether deleting p would delete the site root: p is the
+// root, "/" or a folder that contains it (reached with "..").
+func holdsRoot(p, root string) bool {
+	p = strings.TrimSuffix(p, "/")
+	return p == "" || strings.HasPrefix(strings.TrimSuffix(root, "/")+"/", p+"/")
+}
+
+// parseBool reads an on/off value; anything else is an error, so a typo
+// never turns a protection off.
+func parseBool(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "y", "on", "si", "sì", "s":
+		return true, nil
+	case "0", "false", "no", "n", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid on/off value %q (use true or false)", v)
+}
+
 func setField(s *core.Site, k, v string) error {
-	b := func() bool { return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") }
+	var berr error
+	b := func() bool {
+		x, err := parseBool(v)
+		berr = err
+		return x
+	}
+	if err := setField1(s, k, v, b); err != nil {
+		return err
+	}
+	return berr
+}
+
+func setField1(s *core.Site, k, v string, b func() bool) error {
 	switch strings.ToLower(k) {
 	case "name":
 		s.Name = v
@@ -243,7 +274,12 @@ func setField(s *core.Site, k, v string) error {
 	case "protocol":
 		s.Protocol = core.Protocol(v)
 	case "auth":
-		s.Auth = core.AuthType(v)
+		switch a := core.AuthType(v); a {
+		case core.AuthPassword, core.AuthKey, core.AuthAgent, core.AuthAnonymous, core.AuthAsk:
+			s.Auth = a
+		default:
+			return fmt.Errorf("invalid auth %q (password, key, agent, anonymous, ask)", v)
+		}
 	case "keyfile":
 		s.KeyFile = v
 	case "remotepath":
@@ -550,8 +586,14 @@ func main() {
 		if from == to {
 			fail(fmt.Errorf("%s: source and destination are the same", from))
 		}
-		if ok, err := core.Exists(c, to); err == nil && ok && !a.has("force") {
-			fail(fmt.Errorf("%s already exists: pass --force to replace it", to))
+		if !a.has("force") {
+			taken, err := core.RenameTaken(c, from, to)
+			if err != nil {
+				fail(err)
+			}
+			if taken {
+				fail(fmt.Errorf("%s already exists: pass --force to replace it", to))
+			}
 		}
 		if err := c.Rename(from, to); err != nil {
 			fail(err)
@@ -563,8 +605,8 @@ func main() {
 		s, c := connect(a.pos[0])
 		defer c.Close()
 		p := core.ResolvePath(c, s, a.pos[1])
-		if p == "/" || p == core.ResolvePath(c, s, "") {
-			fail(fmt.Errorf("refusing to delete the site root %s", p))
+		if root := core.ResolvePath(c, s, ""); holdsRoot(p, root) {
+			fail(fmt.Errorf("refusing to delete %s: it is the site root or contains it (%s)", p, root))
 		}
 		e, err := core.Lstat(c, p)
 		if err != nil {
@@ -692,11 +734,17 @@ func sites(a args) {
 		if err != nil {
 			fail(err)
 		}
+		if saved.Auth == core.AuthAsk {
+			core.DeletePassword(saved.ID) // "ask every time": nothing stays saved
+		}
 		out(map[string]interface{}{"site": view(saved, true)})
 	case "set-password":
 		only(a)
 		need(a, 2, "sites set-password <site>")
 		s := findSite(a.pos[1])
+		if s.Auth == core.AuthAsk {
+			fail(fmt.Errorf("%s asks for the password every time and stores none: set auth=password first", s.FullPath()))
+		}
 		if err := core.SetPassword(s.ID, readSecret()); err != nil {
 			fail(err)
 		}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"golang.org/x/text/unicode/norm"
 )
 
 // EditSession is a remote file opened in a local editor; every save is
@@ -32,10 +33,11 @@ type EditSession struct {
 	Keep       bool      `json:"keep,omitempty"` // local copy lives in the site's local folder and is not deleted on close
 	Error      string    `json:"error,omitempty"`
 
-	hash  [32]byte // content the server has, as far as this session knows
-	timer *time.Timer
-	busy  bool // an upload is running
-	dirty bool // the file was saved again while uploading
+	hash   [32]byte // content the server has, as far as this session knows
+	server string   // ServerOf the site when the file was opened
+	timer  *time.Timer
+	busy   bool // an upload is running
+	dirty  bool // the file was saved again while uploading
 }
 
 // Open modes, for when the local copy differs from the server's.
@@ -66,7 +68,7 @@ func (e *LocalDiffersError) Error() string {
 
 type Editor struct {
 	mu       sync.Mutex
-	sessions map[string]*EditSession // by local path
+	sessions map[string]*EditSession // by editKey of the local path
 	watcher  *fsnotify.Watcher
 	dirs     map[string]int
 	conns    map[string]*editConn // by site id
@@ -122,6 +124,31 @@ func editLocalPath(site *Site, remote string) (string, bool) {
 		r = strings.TrimPrefix(r, base)
 	}
 	return filepath.Join(local, filepath.FromSlash(strings.TrimPrefix(r, "/"))), true
+}
+
+// editKey is the key of a local copy in Editor.sessions. On a
+// case-insensitive Mac volume "Config.php" and "config.php" are one file, and
+// the watcher reports it with the case it has on disk: the key folds case
+// (and Unicode normalization) so the save finds its session, and two remote
+// files differing only in case cannot share a copy unnoticed.
+func editKey(local string) string {
+	if caseInsensitive(existingAncestor(filepath.Dir(local))) {
+		return strings.ToLower(norm.NFC.String(local))
+	}
+	return local
+}
+
+// riskyExt lists extensions that macOS would run, install or act on when
+// opened with their default app (Terminal, Python Launcher, Java, Installer,
+// System Settings…). A remote file is someone else's content: these are
+// opened as text.
+var riskyExt = map[string]bool{
+	".command": true, ".tool": true, ".terminal": true, ".sh": true, ".bash": true, ".zsh": true, ".csh": true,
+	".ksh": true, ".py": true, ".pyw": true, ".pyc": true, ".pl": true, ".rb": true, ".jar": true, ".jnlp": true,
+	".app": true, ".pkg": true, ".mpkg": true, ".dmg": true, ".workflow": true, ".action": true,
+	".scpt": true, ".scptd": true, ".applescript": true, ".fileloc": true, ".inetloc": true, ".webloc": true,
+	".url": true, ".prefpane": true, ".saver": true, ".mobileconfig": true, ".shortcut": true, ".osax": true,
+	".kext": true, ".plugin": true, ".bundle": true, ".service": true, ".definition": true, ".itermcolors": true,
 }
 
 func (e *Editor) site(id string) (*Site, error) {
@@ -265,8 +292,16 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 		return EditSession{}, err
 	}
 	local, keep := editLocalPath(site, remote)
+	key := editKey(local)
 	e.mu.Lock()
-	err = e.otherOwner(local, site.ID, remote)
+	err = e.otherOwner(key, site.ID, remote)
+	// an upload running or done while we download makes what we download
+	// older than the local copy: it must not be written over it
+	var uploadsBefore int
+	var busyBefore bool
+	if k := e.sessions[key]; k != nil {
+		uploadsBefore, busyBefore = k.Uploads, k.busy
+	}
 	e.mu.Unlock()
 	if err != nil {
 		return EditSession{}, err
@@ -284,15 +319,16 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	}
 	serverHash := sha256.Sum256(buf.Bytes())
 
-	write := true
+	write, stale := true, false
 	if cur, err := os.ReadFile(local); err == nil {
 		lh := sha256.Sum256(cur)
 		e.mu.Lock()
-		known := e.sessions[local]
+		known := e.sessions[key]
+		stale = known != nil && (busyBefore || known.busy || known.Uploads != uploadsBefore)
 		synced := known != nil && known.hash == lh // nothing unsaved: safe to refresh
 		e.mu.Unlock()
 		switch {
-		case lh == serverHash, mode == EditLocal:
+		case lh == serverHash, mode == EditLocal, stale:
 			write = false
 		case mode == EditServer, synced:
 		default:
@@ -312,49 +348,98 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	}
 
 	e.mu.Lock()
-	if err := e.otherOwner(local, site.ID, remote); err != nil { // opened meanwhile
+	if err := e.otherOwner(key, site.ID, remote); err != nil { // opened meanwhile
 		e.mu.Unlock()
 		return EditSession{}, err
 	}
-	s, exists := e.sessions[local]
+	s, exists := e.sessions[key]
 	if !exists {
 		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Keep: keep, Opened: time.Now()}
-		e.sessions[local] = s
-	}
-	s.hash = serverHash
-	s.State, s.Error = "watching", ""
-	dir := filepath.Dir(local)
-	if e.dirs[dir] == 0 {
-		e.watcher.Add(dir)
-	}
-	if !exists {
+		e.sessions[key] = s
+		dir := filepath.Dir(local)
+		if e.dirs[dir] == 0 {
+			e.watcher.Add(dir)
+		}
 		e.dirs[dir]++
 	}
+	prev := *s
+	if !stale || !exists {
+		s.hash = serverHash
+		s.State, s.Error = "watching", ""
+	}
+	s.server = ServerOf(site)
 	snap := *s
 	e.mu.Unlock()
 
+	// on failure nothing is left behind: a session the app does not show
+	// would keep uploading every save of that file
+	undo := func(err error) (EditSession, error) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.sessions[key] == s {
+			if exists {
+				s.hash, s.State, s.Error, s.server = prev.hash, prev.State, prev.Error, prev.server
+			} else {
+				e.drop(key, s)
+			}
+		}
+		return EditSession{}, err
+	}
 	if write {
 		if err := os.WriteFile(local, buf.Bytes(), fileMode); err != nil {
-			return EditSession{}, err
+			return undo(err)
 		}
 	}
-	if e.Launch != nil {
-		e.emit(snap)
-		return snap, e.Launch(local)
-	}
-	args := []string{}
-	if e.App != nil && e.App() != "" {
-		args = append(args, "-a", e.App())
-	}
-	args = append(args, local)
-	if out, err := exec.Command("open", args...).CombinedOutput(); err != nil {
-		// no default app for this extension: fall back to the text editor
-		if out2, err2 := exec.Command("open", "-t", local).CombinedOutput(); err2 != nil {
-			return snap, fmt.Errorf("open: %s %s", out, out2)
-		}
+	if err := e.launch(local); err != nil {
+		return undo(err)
 	}
 	e.emit(snap)
 	return snap, nil
+}
+
+// launch opens the local copy in the editor chosen in the settings, or in
+// the default app for its type; files macOS would run open as text.
+func (e *Editor) launch(local string) error {
+	if e.Launch != nil {
+		return e.Launch(local)
+	}
+	app := ""
+	if e.App != nil {
+		app = e.App()
+	}
+	if out, err := exec.Command("open", openArgs(app, local)...).CombinedOutput(); err != nil {
+		// no default app for this extension: fall back to the text editor
+		if out2, err2 := exec.Command("open", "-t", local).CombinedOutput(); err2 != nil {
+			return fmt.Errorf("open: %s %s", out, out2)
+		}
+	}
+	return nil
+}
+
+// openArgs are the arguments of "open" for the local copy.
+func openArgs(app, local string) []string {
+	switch {
+	case app != "":
+		return []string{"-a", app, local}
+	case riskyExt[strings.ToLower(filepath.Ext(local))]:
+		return []string{"-t", local}
+	}
+	return []string{local}
+}
+
+// drop forgets a session and stops watching its folder if no other session
+// needs it. Callers hold e.mu.
+func (e *Editor) drop(key string, s *EditSession) {
+	dir := filepath.Dir(s.Local)
+	e.dirs[dir]--
+	if e.dirs[dir] <= 0 {
+		e.watcher.Remove(dir)
+		delete(e.dirs, dir)
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	delete(e.sessions, key)
 }
 
 // otherOwner fails if local is already the copy of another file being
@@ -362,12 +447,12 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 // one project) map the same remote path to the same local file, and a shared
 // session would upload the saves to the site that opened it first. Callers
 // hold e.mu.
-func (e *Editor) otherOwner(local, siteID, remote string) error {
-	s := e.sessions[local]
+func (e *Editor) otherOwner(key, siteID, remote string) error {
+	s := e.sessions[key]
 	if s == nil || s.SiteID == siteID && path.Clean("/"+s.Remote) == path.Clean("/"+remote) {
 		return nil
 	}
-	return fmt.Errorf("la copia locale %s è già aperta in modifica per %s:%s; chiudi quella modifica prima di aprire questo file", local, s.SiteName, s.Remote)
+	return fmt.Errorf("la copia locale %s è già aperta in modifica per %s:%s; chiudi quella modifica prima di aprire questo file", s.Local, s.SiteName, s.Remote)
 }
 
 func (e *Editor) Sessions() []EditSession {
@@ -389,23 +474,14 @@ func (e *Editor) Close(id string) (kept string) {
 	defer e.mu.Unlock()
 	for k, s := range e.sessions {
 		if s.ID == id {
-			dir := filepath.Dir(k)
-			e.dirs[dir]--
-			if e.dirs[dir] <= 0 {
-				e.watcher.Remove(dir)
-				delete(e.dirs, dir)
-			}
-			if s.timer != nil {
-				s.timer.Stop()
-			}
 			if !s.Keep {
-				if data, err := os.ReadFile(k); err == nil && sha256.Sum256(data) != s.hash {
-					kept = k
+				if data, err := os.ReadFile(s.Local); err == nil && sha256.Sum256(data) != s.hash {
+					kept = s.Local
 				} else {
-					os.Remove(k)
+					os.Remove(s.Local)
 				}
 			}
-			delete(e.sessions, k)
+			e.drop(k, s)
 		}
 	}
 	return kept
@@ -428,8 +504,9 @@ func (e *Editor) loop() {
 			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
 				continue
 			}
+			key := editKey(ev.Name)
 			e.mu.Lock()
-			s := e.sessions[ev.Name]
+			s := e.sessions[key]
 			if s != nil {
 				if s.timer != nil {
 					s.timer.Stop()
@@ -448,8 +525,9 @@ func (e *Editor) loop() {
 // dirty and the running upload goes round again with the new content, so the
 // server always ends up with the last save.
 func (e *Editor) upload(local string) {
+	key := editKey(local)
 	e.mu.Lock()
-	s := e.sessions[local]
+	s := e.sessions[key]
 	if s == nil || s.busy {
 		if s != nil {
 			s.dirty = true
@@ -460,9 +538,9 @@ func (e *Editor) upload(local string) {
 	s.busy = true
 	e.mu.Unlock()
 	for {
-		e.uploadOnce(local)
+		e.uploadOnce(key)
 		e.mu.Lock()
-		s = e.sessions[local]
+		s = e.sessions[key]
 		if s == nil || !s.dirty {
 			if s != nil {
 				s.busy = false
@@ -475,20 +553,28 @@ func (e *Editor) upload(local string) {
 	}
 }
 
-func (e *Editor) uploadOnce(local string) {
+func (e *Editor) uploadOnce(key string) {
+	e.mu.Lock()
+	s := e.sessions[key]
+	if s == nil {
+		e.mu.Unlock()
+		return
+	}
+	local := s.Local
+	e.mu.Unlock()
 	data, err := os.ReadFile(local)
 	if err != nil {
 		return // file mid-replace; next event will retry
 	}
 	h := sha256.Sum256(data)
 	e.mu.Lock()
-	s := e.sessions[local]
+	s = e.sessions[key]
 	if s == nil || s.hash == h {
 		e.mu.Unlock()
 		return
 	}
 	s.State = "uploading"
-	siteID, remote := s.SiteID, s.Remote
+	siteID, remote, server := s.SiteID, s.Remote, s.server
 	snap := *s
 	e.mu.Unlock()
 	e.emit(snap)
@@ -497,6 +583,11 @@ func (e *Editor) uploadOnce(local string) {
 		site, err := e.site(siteID)
 		if err != nil {
 			return err
+		}
+		if server != "" && ServerOf(site) != server {
+			// the site now points to another server or account: the file
+			// was opened from the old one and must not land on the new one
+			return fmt.Errorf("il sito ora punta a un altro server o utente: chiudi questa modifica e riapri il file")
 		}
 		return e.withConn(site, func(c Client) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -512,7 +603,7 @@ func (e *Editor) uploadOnce(local string) {
 	}()
 
 	e.mu.Lock()
-	if s = e.sessions[local]; s == nil {
+	if s = e.sessions[key]; s == nil {
 		e.mu.Unlock()
 		return
 	}
