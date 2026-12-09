@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Progress receives byte and file counters during a transfer.
@@ -71,6 +73,12 @@ func excluded(name string, pats []string) bool {
 	return false
 }
 
+// junk are files that every sync skips but that are worth nothing: a folder
+// deleted by a sync goes with them.
+func junk(name string) bool {
+	return name == ".DS_Store" || name == "Thumbs.db" || strings.HasSuffix(name, ".ftport-part") || isSideName(name)
+}
+
 // trashLocal removes a local file or folder during a sync; tests replace it.
 var trashLocal = MoveToTrash
 
@@ -130,15 +138,20 @@ type dirCache struct {
 
 func newDirCache(c Client) *dirCache { return &dirCache{c: c, m: map[string]map[string]Entry{}} }
 
-// caseTwin finds in a listing the entry that is p under another case
-// ("Logo.png" for "logo.png"), when the server confirms with Stat that it
-// does not tell them apart (IIS, SFTP on a case-insensitive disk). Elsewhere
-// they are two files and there is none.
+// caseTwin finds in a listing the entry that is p under another name: the
+// same name in another Unicode form ("café" decomposed on the Mac, composed
+// on the server), or under another case ("Logo.png" for "logo.png") when the
+// server confirms with Stat that it does not tell them apart (IIS, SFTP on a
+// case-insensitive disk). Elsewhere they are two files and there is none.
 func caseTwin(c Client, p string, list map[string]Entry) (Entry, bool) {
-	k := foldName(path.Base(p))
+	base := path.Base(p)
+	k := foldName(base)
 	var twin Entry
 	n := 0
 	for name, e := range list {
+		if norm.NFC.String(name) == norm.NFC.String(base) {
+			return e, true
+		}
 		if foldName(name) == k {
 			twin = e
 			n++
@@ -151,6 +164,30 @@ func caseTwin(c Client, p string, list map[string]Entry) (Entry, bool) {
 		return Entry{}, false
 	}
 	return twin, true
+}
+
+// unlisted finds a hidden file that the listing of its folder does not show:
+// some FTP servers leave dotfiles out of LIST and refuse LIST -a. Taken as
+// new, an existing .htaccess would be replaced even with "skip existing" and
+// lose its permissions. Stat asks for it by name, only when the listing
+// shows no dotfile at all (a server that lists them has none by that name).
+func unlisted(c Client, p string, list map[string]Entry) (Entry, bool, error) {
+	if !strings.HasPrefix(path.Base(p), ".") {
+		return Entry{}, false, nil
+	}
+	for name := range list {
+		if strings.HasPrefix(name, ".") {
+			return Entry{}, false, nil
+		}
+	}
+	e, err := c.Stat(p)
+	if err == nil {
+		return e, true, nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return Entry{}, false, nil
+	}
+	return Entry{}, false, err
 }
 
 // lookup finds p in the listing of its folder. A folder that cannot be
@@ -177,6 +214,9 @@ func (d *dirCache) lookup(p string) (Entry, bool, error) {
 		// "logo.png": taken as new, it would be overwritten even with
 		// "skip existing"
 		e, ok = caseTwin(d.c, p, items)
+	}
+	if !ok {
+		return unlisted(d.c, p, items)
 	}
 	return e, ok, nil
 }
@@ -402,6 +442,9 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 		case "mkdir-remote":
 			err = ensureRemote(it.Remote)
 		case "mkdir-local":
+			if it.renameFrom != "" {
+				os.Rename(it.renameFrom, it.Local) // best effort: only the case changes
+			}
 			err = os.MkdirAll(it.Local, 0o755)
 		case "upload":
 			if err = ensureRemote(path.Dir(it.Remote)); err != nil {
@@ -445,6 +488,9 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 			out, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 			if err != nil {
 				break
+			}
+			if st, serr := os.Stat(it.Local); serr == nil && st.Mode().IsRegular() {
+				out.Chmod(st.Mode().Perm()) // a script replaced by a download stays executable
 			}
 			cp := hist.Capture(it.Remote, it.Size)
 			var w io.Writer = out
@@ -532,6 +578,9 @@ func planUploadTo(c Client, local, remote string, opts Opts) ([]Item, error) {
 		if ok {
 			e := ex
 			it.exists = &e
+			if ex.Path != "" && path.Dir(ex.Path) == path.Dir(rp) {
+				it.Remote = ex.Path // the name the server already uses for it
+			}
 		}
 		items = append(items, it)
 		return nil
@@ -542,11 +591,17 @@ func planUploadTo(c Client, local, remote string, opts Opts) ([]Item, error) {
 		}
 		return items, nil
 	}
+	if e, ok, err := dc.lookup(remote); err != nil {
+		return nil, err
+	} else if ok && e.IsDir && e.Path != "" && path.Dir(e.Path) == path.Dir(remote) {
+		remote = e.Path // the server's name for the same folder
+	}
 	items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: filepath.Base(local)})
 	root := local // Walk does not enter a root that is a symlink: walk its target
 	if r, err := filepath.EvalSymlinks(local); err == nil {
 		root = r
 	}
+	remoteDirs := map[string]string{} // local rel folder → its remote path
 	err = filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -558,15 +613,23 @@ func planUploadTo(c Client, local, remote string, opts Opts) ([]Item, error) {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, p)
+		// inside a folder the server has under another name (the same name
+		// in another Unicode form), go on with the server's name
 		rp := path.Join(remote, filepath.ToSlash(rel))
+		if parent, ok := remoteDirs[filepath.Dir(rel)]; ok {
+			rp = path.Join(parent, fi.Name())
+		}
 		if fi.IsDir() {
 			if p != root {
-				if _, ok, err := dc.lookup(rp); err != nil {
+				if e, ok, err := dc.lookup(rp); err != nil {
 					return err
 				} else if !ok {
 					items = append(items, Item{Action: "mkdir-remote", Remote: rp, Rel: rel})
+				} else if e.Path != "" && path.Dir(e.Path) == path.Dir(rp) {
+					rp = e.Path
 				}
 			}
+			remoteDirs[rel] = rp
 		} else if fi.Mode().IsRegular() {
 			return add(p, rp, rel, fi)
 		}
@@ -712,6 +775,10 @@ func UploadConflicts(c Client, locals []string, remoteDir string) ([]string, err
 		if _, ok := names[b]; ok {
 			out = append(out, b)
 		} else if _, ok := caseTwin(c, path.Join(remoteDir, b), names); ok {
+			out = append(out, b)
+		} else if _, ok, err := unlisted(c, path.Join(remoteDir, b), names); err != nil {
+			return nil, err
+		} else if ok {
 			out = append(out, b)
 		}
 	}

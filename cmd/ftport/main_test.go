@@ -104,3 +104,25 @@ func TestSetFieldBools(t *testing.T) {
 		t.Error("unknown auth accepted")
 	}
 }
+
+// With a relative remotePath, "rm site /home/u" (the home folder, given as an
+// absolute path) holds the root too.
+func TestHoldsRootRelativeRemotePath(t *testing.T) {
+	home, root := "/home/u", "public_html"
+	for _, p := range []string{"/home/u", "/home", "/", ".", ""} {
+		if !holdsRoot(absRemote(home, p), absRemote(home, root)) {
+			t.Errorf("%q does not hold %q", p, root)
+		}
+	}
+	if holdsRoot(absRemote(home, "/home/u/other"), absRemote(home, root)) {
+		t.Error("sibling refused")
+	}
+}
+
+// A value option followed by another option is an error, not a value.
+func TestValueFlagNeedsValue(t *testing.T) {
+	a := parse([]string{"site", "l", "r", "--exclude=-x", "--limit", "5"})
+	if a.flags["exclude"] != "-x" || a.flags["limit"] != "5" {
+		t.Fatalf("flags %v", a.flags)
+	}
+}

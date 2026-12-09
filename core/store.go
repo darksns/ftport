@@ -314,11 +314,15 @@ func GetPassword(id string) (string, error) {
 		return pw, nil
 	}
 	// Saved before the rename: move it under the new name.
-	if old, oerr := keyring.Get(oldKeychainService, id); oerr == nil {
+	old, oerr := keyring.Get(oldKeychainService, id)
+	if oerr == nil {
 		if keyring.Set(keychainService, id, old) == nil {
 			keyring.Delete(oldKeychainService, id)
 		}
 		return old, nil
+	}
+	if errors.Is(err, keyring.ErrNotFound) && !errors.Is(oerr, keyring.ErrNotFound) {
+		err = oerr // one under the old name may be there but could not be read
 	}
 	return "", err
 }
@@ -327,7 +331,12 @@ func DeletePassword(id string) {
 	keyring.Delete(keychainService, id)
 	keyring.Delete(oldKeychainService, id)
 }
+
+// HasPassword reports whether a secret may be saved for id. Only "not found"
+// means no: a Keychain that cannot be read (locked, access denied, no
+// Keychain at all) may still hold one, and callers use the answer to refuse
+// changes, such as a new host, that would send a saved password elsewhere.
 func HasPassword(id string) bool {
 	_, err := GetPassword(id)
-	return err == nil
+	return !errors.Is(err, keyring.ErrNotFound)
 }

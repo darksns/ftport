@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"ftport/core"
 
@@ -67,22 +68,48 @@ func (a *App) startup(ctx context.Context) {
 	set := core.LoadSettings()
 	a.queue = core.NewQueue(set.Workers)
 	a.queue.Password = a.sessionPassword
-	a.queue.OnChange = func(j core.Job) { runtime.EventsEmit(ctx, "job", j) }
+	a.queue.OnChange = func(j core.Job) { runtime.EventsEmit(ctx, "job", jobView(j)) }
 	core.OnHistoryError = func(err error) { runtime.EventsEmit(ctx, "historyError", err.Error()) }
 	ed, err := core.NewEditor()
 	if err == nil {
 		ed.Password = a.sessionPassword
 		ed.App = func() string { return core.LoadSettings().EditorApp }
-		ed.OnChange = func(s core.EditSession) { runtime.EventsEmit(ctx, "edit", s) }
+		ed.OnChange = func(s core.EditSession) {
+			s.Error = errorText(s.Error)
+			runtime.EventsEmit(ctx, "edit", s)
+		}
 		a.editor = ed
 	}
 }
 
+// shutdown closes the browsing connections, waiting a little for each to say
+// goodbye to the server. Not with a.mu held and not forever: an FTP client
+// stuck in an operation without a deadline keeps its own lock, and its Close
+// would never return.
 func (a *App) shutdown(ctx context.Context) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, c := range a.conns {
-		c.Close()
+	conns := a.conns
+	a.conns = map[string]core.Client{}
+	a.mu.Unlock()
+	closeAll(conns, closeWait)
+}
+
+var closeWait = 2 * time.Second
+
+func closeAll(conns map[string]core.Client, wait time.Duration) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Add(1)
+		go func(c core.Client) {
+			defer wg.Done()
+			c.Close()
+		}(c)
+	}
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(wait):
 	}
 }
 
@@ -127,13 +154,19 @@ func (a *App) GetSite(id string) (SiteView, error) {
 	return SiteView{Site: *s, Path: s.FullPath(), HasPassword: core.HasPassword(s.ID)}, nil
 }
 
-// SaveSite creates or updates a site. An empty password keeps the stored one.
+// SaveSite creates or updates a site from the edit dialog. An empty password
+// keeps the stored one.
 func (a *App) SaveSite(s core.Site, password string) (core.Site, error) {
 	if s.Name == "" || s.Host == "" {
 		return s, errors.New("nome e host sono obbligatori")
 	}
 	var saved core.Site
 	err := core.Update(func(st *core.Store) error {
+		if s.ID != "" {
+			if cur, err := st.Find(s.ID); err == nil && cur.ID == s.ID {
+				s = dialogFields(*cur, s)
+			}
+		}
 		saved = *st.Upsert(s)
 		return nil
 	})
@@ -151,6 +184,20 @@ func (a *App) SaveSite(s core.Site, password string) (core.Site, error) {
 	}
 	a.dropConn(saved.ID)
 	return saved, nil
+}
+
+// dialogFields puts what the edit dialog edits onto the site as stored now.
+// The dialog sends the copy it loaded when it opened: the other fields
+// (accepted certificate and host key, backupAsked, importedFrom…) may have
+// changed since, e.g. by accepting a key on connect or with the CLI, and are
+// kept. Upsert still clears the trust if the host or port changed.
+func dialogFields(stored, d core.Site) core.Site {
+	s := stored
+	s.Name, s.Folder, s.Notes = d.Name, d.Folder, d.Notes
+	s.Protocol, s.Host, s.Port, s.User, s.Auth, s.KeyFile = d.Protocol, d.Host, d.Port, d.User, d.Auth, d.KeyFile
+	s.RemotePath, s.LocalPath = d.RemotePath, d.LocalPath
+	s.ReadOnly, s.NoDelete, s.InsecureTLS, s.DisableEPSV, s.NoHistory = d.ReadOnly, d.NoDelete, d.InsecureTLS, d.DisableEPSV, d.NoHistory
+	return s
 }
 
 func (a *App) DeleteSite(id string) error {
@@ -250,16 +297,33 @@ func (a *App) Import(source string, pick bool) (core.ImportResult, error) {
 
 // ---------- browsing ----------
 
+// dropConn forgets the site's connections. They are closed in the background:
+// an FTP client stuck in an operation keeps its lock and its Close waits for
+// it, which must not hold a.mu (every listing, connection and queue password
+// lookup needs it) nor the caller.
 func (a *App) dropConn(id string) {
 	a.mu.Lock()
-	if c := a.conns[id]; c != nil {
-		c.Close()
-		delete(a.conns, id)
-	}
+	c := a.conns[id]
+	delete(a.conns, id)
 	a.mu.Unlock()
+	if c != nil {
+		go c.Close()
+	}
 	if a.editor != nil {
 		a.editor.DropConn(id)
 	}
+}
+
+// dropClient forgets c, which failed or went stale, if it is still the site's
+// connection: another call may have replaced it with a new one meanwhile, and
+// that one stays.
+func (a *App) dropClient(id string, c core.Client) {
+	a.mu.Lock()
+	if a.conns[id] == c {
+		delete(a.conns, id)
+	}
+	a.mu.Unlock()
+	go c.Close()
 }
 
 func (a *App) site(id string) (*core.Site, error) {
@@ -283,7 +347,7 @@ func (a *App) client(id string) (*core.Site, core.Client, error) {
 		if core.Refresh(c, s) { // follows changes made with the CLI too
 			return s, c, nil
 		}
-		a.dropConn(id)
+		a.dropClient(id, c)
 	}
 	c, err = core.Connect(s, pw)
 	if err != nil {
@@ -311,7 +375,7 @@ func (a *App) withClient(id string, fn func(*core.Site, core.Client) error) erro
 	if err = fn(s, c); err == nil || isPermanent(err) {
 		return friendly(err)
 	}
-	a.dropConn(id)
+	a.dropClient(id, c) // only the one that failed: not one another call just made
 	s, c, err2 := a.client(id)
 	if err2 != nil {
 		return friendly(err2)
@@ -353,6 +417,29 @@ func friendly(err error) error {
 		return fmt.Errorf("NEED_PASSWORD: credenziali rifiutate (%s)", m)
 	}
 	return err
+}
+
+// errorText is friendly for the errors of queue jobs and edit sessions, which
+// reach the app as text: a missing password reads NEED_PASSWORD like
+// everywhere else in the UI, not as the CLI's "run `ftport sites
+// set-password`".
+func errorText(m string) string {
+	need := core.ErrNeedsSecret.Error()
+	if i := strings.Index(m, need); i >= 0 {
+		if d, ok := strings.CutPrefix(m[i+len(need):], ": "); ok && d != "" {
+			return "NEED_PASSWORD: " + d
+		}
+		return "NEED_PASSWORD"
+	}
+	if strings.Contains(m, "ssh: unable to authenticate") {
+		return "NEED_PASSWORD: credenziali rifiutate (" + m + ")"
+	}
+	return m
+}
+
+func jobView(j core.Job) core.Job {
+	j.Error = errorText(j.Error)
+	return j
 }
 
 // Connect opens the site with a password typed by the user.
@@ -650,11 +737,25 @@ func (a *App) SyncStart(r SyncRequest) error {
 
 func (a *App) DefaultExcludes() []string { return core.DefaultSyncExcludes }
 
-func (a *App) Jobs() []core.Job           { return a.queue.Jobs() }
-func (a *App) CancelJob(id string)        { a.queue.Cancel(id) }
-func (a *App) RetryJob(id string)         { a.queue.Retry(id) }
-func (a *App) ClearFinishedJobs()         { a.queue.ClearFinished() }
-func (a *App) RevealLocal(p string) error { return exec.Command("open", "-R", p).Run() }
+func (a *App) Jobs() []core.Job {
+	jobs := a.queue.Jobs()
+	for i := range jobs {
+		jobs[i] = jobView(jobs[i])
+	}
+	return jobs
+}
+
+func (a *App) CancelJob(id string) { a.queue.Cancel(id) }
+func (a *App) RetryJob(id string)  { a.queue.Retry(id) }
+func (a *App) ClearFinishedJobs()  { a.queue.ClearFinished() }
+
+// RevealLocal shows a local file in the Finder.
+func (a *App) RevealLocal(p string) error {
+	if _, err := os.Stat(p); err != nil {
+		return fmt.Errorf("non trovo %s: è stato spostato o eliminato?", p)
+	}
+	return exec.Command("open", "-R", p).Run()
+}
 
 // ---------- remote editing ----------
 

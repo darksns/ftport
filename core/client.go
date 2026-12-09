@@ -81,7 +81,31 @@ func Connect(s *Site, override string) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	absoluteRemotePath(s, c.Home())
 	return newGuarded(c, s), nil
+}
+
+// absoluteRemotePath turns a remote path typed relative to the login folder
+// ("public_html") into the absolute one ("/home/u/public_html"), in s and in
+// the saved site. With a relative root the app's breadcrumbs and Up lead to
+// the wrong folders, a file reached from the root and the same file reached
+// by its absolute path are two files for the history and the editor, and a
+// restore from the site's history wrote to "/public_html/…".
+func absoluteRemotePath(s *Site, home string) {
+	rel := s.RemotePath
+	if rel == "" || strings.HasPrefix(rel, "/") || !strings.HasPrefix(home, "/") {
+		return
+	}
+	s.RemotePath = path.Join(home, rel)
+	if s.ID == "" {
+		return
+	}
+	Update(func(st *Store) error {
+		if x, err := st.Find(s.ID); err == nil && x.RemotePath == rel {
+			x.RemotePath = s.RemotePath
+		}
+		return nil
+	})
 }
 
 // guarded enforces per-site permissions (read-only / no-delete) and drops

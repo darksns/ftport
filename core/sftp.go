@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,13 +26,80 @@ type sftpClient struct {
 	ssh  *ssh.Client
 	c    *sftp.Client
 	home string
+	// server is ServerOf the site: what the server's answer about setting
+	// times is remembered under (refusedTimes)
+	server string
 	// inexact is set when the server refused to set a modification time:
 	// uploaded files then carry the upload time, and comparing times for
 	// equality would upload them again at every sync
 	inexact atomic.Bool
 }
 
-func (c *sftpClient) ExactTimes() bool { return !c.inexact.Load() }
+func (c *sftpClient) ExactTimes() bool { return !c.inexact.Load() && !timesRefused(c.server) }
+
+// refusedTimes remembers the SFTP servers (ServerOf) that refused to set a
+// modification time. The flag on one connection is not enough: a sync
+// planned on a new one (a queue worker, a preview, the next CLI run) would
+// compare times for equality and upload every file again. It is kept for
+// the process and in DataDir, so CLI runs share it; a server that later sets
+// a time is taken off. The file is a hint: losing an update to another
+// process only means learning it again at the next upload.
+var refusedTimes struct {
+	sync.Mutex
+	file string          // the file m was read from (DataDir can change in tests)
+	m    map[string]bool // server → refused
+}
+
+func refusedTimesFile() string { return filepath.Join(DataDir(), "settime-refused.json") }
+
+// readRefusedTimes reads the saved list; a missing or unreadable file is
+// an empty one. Callers hold refusedTimes.
+func readRefusedTimes(file string) map[string]bool {
+	m := map[string]bool{}
+	var list []string
+	if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &list) == nil {
+		for _, s := range list {
+			m[s] = true
+		}
+	}
+	return m
+}
+
+func timesRefused(server string) bool {
+	refusedTimes.Lock()
+	defer refusedTimes.Unlock()
+	if f := refusedTimesFile(); refusedTimes.m == nil || refusedTimes.file != f {
+		refusedTimes.file, refusedTimes.m = f, readRefusedTimes(f)
+	}
+	return refusedTimes.m[server]
+}
+
+// rememberTimes records whether server set a modification time. The file is
+// written only when the answer changes.
+func rememberTimes(server string, refused bool) {
+	if server == "" || timesRefused(server) == refused {
+		return
+	}
+	refusedTimes.Lock()
+	defer refusedTimes.Unlock()
+	f := refusedTimesFile()
+	m := readRefusedTimes(f) // what other processes saved meanwhile
+	if refused {
+		m[server] = true
+	} else {
+		delete(m, server)
+	}
+	refusedTimes.file, refusedTimes.m = f, m
+	list := make([]string, 0, len(m))
+	for s := range m {
+		list = append(list, s)
+	}
+	slices.Sort(list)
+	data, _ := json.Marshal(list)
+	if os.MkdirAll(DataDir(), 0o700) == nil {
+		writeFileAtomic(f, data, 0o600) // best effort: the process still knows
+	}
+}
 
 // knownHostsFile is where earlier versions recorded hosts on first use. It
 // is still read, but new keys are accepted per site (Site.TrustedHostKey).
@@ -74,25 +142,31 @@ func TrustedKey(keyType, fingerprint string) string { return keyType + " " + fin
 // stops with a HostKeyError, so the app can show the fingerprint and ask, as
 // it does for FTPS certificates. A known_hosts file that cannot be parsed is
 // skipped: its hosts count as unknown and are asked about, never accepted.
+// A key marked @revoked in any of the files is refused, even if it was
+// accepted for the site or another file lists it.
 func hostKeyCallback(s *Site) ssh.HostKeyCallback {
 	return func(host string, remote net.Addr, key ssh.PublicKey) error {
 		fp := ssh.FingerprintSHA256(key)
-		if s.TrustedHostKey == TrustedKey(key.Type(), fp) {
-			return nil
-		}
-		known := false
+		var checks []error // one per readable known_hosts file
 		for _, f := range knownHostsFiles() {
 			cb, err := knownhosts.New(f)
 			if err != nil {
 				continue
 			}
 			err = cb(host, remote, key)
-			if err == nil {
-				return nil
-			}
 			var re *knownhosts.RevokedError
 			if errors.As(err, &re) {
 				return fmt.Errorf("la chiave del server %s è revocata in %s", host, f)
+			}
+			checks = append(checks, err)
+		}
+		if s.TrustedHostKey == TrustedKey(key.Type(), fp) {
+			return nil
+		}
+		known := false
+		for _, err := range checks {
+			if err == nil {
+				return nil
 			}
 			var ke *knownhosts.KeyError
 			if errors.As(err, &ke) && len(ke.Want) > 0 {
@@ -183,11 +257,18 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 		port = 22
 	}
 	var auths []ssh.AuthMethod
+	// the key file counts only with key authentication: a site switched to
+	// password or agent keeps it in its settings (the form sends it even
+	// when hidden), and reading it would turn the password into a passphrase
+	keyFile := ""
+	if s.Auth == AuthKey {
+		keyFile = s.KeyFile
+	}
 	// keyErr is a key that needs a passphrase we do not have (or that is
 	// wrong): the agent may still hold the key, else the app asks for it
 	var keyErr error
-	if s.KeyFile != "" {
-		kf := ExpandHome(s.KeyFile)
+	if keyFile != "" {
+		kf := ExpandHome(keyFile)
 		data, err := os.ReadFile(kf)
 		if err != nil {
 			return nil, fmt.Errorf("reading key file: %w", err)
@@ -225,7 +306,7 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 	otherPrompt := false
 	// with a key file the password is its passphrase: it is never sent to
 	// the server as a login password
-	if pass != "" && (s.Auth != AuthKey || s.KeyFile == "") {
+	if pass != "" && keyFile == "" {
 		auths = append(auths, ssh.Password(pass), ssh.KeyboardInteractive(passwordAnswers(pass, &otherPrompt)))
 	}
 	addr := net.JoinHostPort(s.Host, strconv.Itoa(port))
@@ -254,7 +335,7 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 		if keyErr != nil && strings.Contains(err.Error(), "unable to authenticate") {
 			return nil, keyErr // the agent did not have the key either
 		}
-		if s.Auth == AuthKey && s.KeyFile != "" && strings.Contains(err.Error(), "ssh: unable to authenticate") {
+		if keyFile != "" && strings.Contains(err.Error(), "ssh: unable to authenticate") {
 			// the key was refused: asking for a password would not help
 			return nil, errors.New(strings.Replace(err.Error(), "ssh: unable to authenticate", "il server ha rifiutato la chiave SSH", 1))
 		}
@@ -269,7 +350,7 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 	if home == "" {
 		home = "/"
 	}
-	return &sftpClient{ssh: sc, c: c, home: home}, nil
+	return &sftpClient{ssh: sc, c: c, home: home, server: ServerOf(s)}, nil
 }
 
 func fiToEntry(dir string, fi os.FileInfo) Entry {
@@ -404,6 +485,9 @@ func (c *sftpClient) SetModTime(p string, t time.Time) error {
 	err := c.c.Chtimes(p, t, t)
 	if err != nil {
 		c.inexact.Store(true)
+	}
+	if !errors.Is(err, sftp.ErrSSHFxConnectionLost) { // an answer of the server
+		rememberTimes(c.server, err != nil)
 	}
 	return err
 }

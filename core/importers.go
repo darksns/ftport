@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -18,6 +19,10 @@ import (
 type Imported struct {
 	Site     Site
 	Password string
+	// LegacyKeys are the ImportedFrom values earlier versions gave the same
+	// site: a site saved with one of them is updated (and gets the new key)
+	// instead of being imported again beside it.
+	LegacyKeys []string
 }
 
 type ImportResult struct {
@@ -87,11 +92,24 @@ func ParseFileZilla(file string, prefix string) ([]Imported, []string, error) {
 				if err := dec.DecodeElement(&s, &t); err != nil {
 					return nil, nil, err
 				}
-				folder := CleanFolder(prefix + "/" + strings.Join(stack, "/"))
-				im, ok := fzToSite(s, folder)
+				// the site is recognised by where it is in FileZilla
+				// (fzToSite's ImportedFrom), not by where the import puts
+				// it: the app imports under "FileZilla", the CLI under
+				// --folder or at the top
+				fzFolder := CleanFolder(strings.Join(stack, "/"))
+				folder := CleanFolder(prefix + "/" + fzFolder)
+				im, ok := fzToSite(s, fzFolder)
 				if !ok {
 					skipped = append(skipped, folder+"/"+s.Name+" (unsupported protocol)")
 					continue
+				}
+				im.Site.Folder = folder
+				// earlier versions keyed it on the folder with the prefix
+				for _, p := range []string{prefix, "FileZilla"} {
+					old := Site{Folder: CleanFolder(p + "/" + fzFolder), Name: im.Site.Name}
+					if k := "filezilla:" + old.FullPath(); k != im.Site.ImportedFrom && !slices.Contains(im.LegacyKeys, k) {
+						im.LegacyKeys = append(im.LegacyKeys, k)
+					}
 				}
 				out = append(out, im)
 			}
@@ -158,6 +176,8 @@ func fzToSite(s fzServer, folder string) (Imported, bool) {
 	} else if s.Pass.Encoding == "" {
 		pass = s.Pass.Value
 	}
+	// folder is where the site is in FileZilla's Site Manager, so this is
+	// the same whatever folder the import puts it in
 	site.ImportedFrom = "filezilla:" + site.FullPath()
 	return Imported{Site: site, Password: pass}, true
 }
@@ -320,7 +340,12 @@ func ParseTransmit(file string, prefix string) ([]Imported, []string, error) {
 		if site.Name == "" {
 			site.Name = site.Host
 		}
-		site.ImportedFrom = "transmit:" + str(m, "identifier")
+		// the key is Transmit's own id, independent of the folder the import
+		// uses; without one the site is not matched on a re-import (an empty
+		// id shared by several sites would merge them into one)
+		if id := str(m, "identifier"); id != "" {
+			site.ImportedFrom = "transmit:" + id
+		}
 		out = append(out, Imported{Site: site})
 	}
 	return out, skipped, nil
@@ -378,7 +403,18 @@ func ApplyImport(source string, items []Imported, skipped []string, check func(o
 		for _, im := range items {
 			s := im.Site
 			var ex *Site
-			if id, ok := byKey[s.ImportedFrom]; ok {
+			id, ok := byKey[s.ImportedFrom]
+			if !ok && s.ImportedFrom != "" {
+				for _, k := range im.LegacyKeys {
+					if id, ok = byKey[k]; ok {
+						// the site gets the new key: no other item claims
+						// it with the old one
+						delete(byKey, k)
+						break
+					}
+				}
+			}
+			if ok {
 				ex, _ = st.Find(id)
 			}
 			if ex != nil {
@@ -401,9 +437,13 @@ func ApplyImport(source string, items []Imported, skipped []string, check func(o
 			if s.ImportedFrom != "" {
 				byKey[s.ImportedFrom] = saved.ID // the same site twice in the file updates it
 			}
-			if saved.Auth == AuthAsk {
+			switch {
+			case saved.Auth == AuthAsk:
 				drop = append(drop, saved.ID) // nothing stays saved
-			} else if im.Password != "" {
+			case saved.Auth == AuthKey && saved.KeyFile != "":
+				// the Keychain holds the key's passphrase (dialSFTP): the
+				// other client's login password would take its place
+			case im.Password != "":
 				pws = append(pws, pw{saved.ID, im.Password})
 			}
 		}

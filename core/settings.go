@@ -47,8 +47,45 @@ func LoadSettings() Settings {
 	return s
 }
 
+// SaveSettings writes the settings through a temporary file and a rename:
+// LoadSettings (in the app or a CLI run at the same time) never reads a half
+// written file, which it would take for no settings at all.
 func SaveSettings(s Settings) error {
-	os.MkdirAll(DataDir(), 0o700)
-	data, _ := json.MarshalIndent(s, "", "  ")
-	return os.WriteFile(settingsFile(), data, 0o600)
+	if err := os.MkdirAll(DataDir(), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(settingsFile(), data, 0o600)
+}
+
+// writeFileAtomic replaces file with data: it is written to a temporary file
+// of its own in the same folder (two writers do not share one), synced and
+// renamed over file, so readers and a crash see the old or the new content,
+// never a truncated one.
+func writeFileAtomic(file string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, perm)
+	}
+	if err == nil {
+		err = os.Rename(tmp, file)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }

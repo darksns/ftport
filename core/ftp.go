@@ -111,7 +111,16 @@ func (c *ftpClient) CanChmod(p string, mode uint32) bool {
 	return c.chmodOK == 1
 }
 
+// ErrKeyAuthFTP refuses SSH key or agent authentication on an FTP or FTPS
+// site: the secret saved for such a site is a key's passphrase (or meant
+// for SSH), and FTP would send it to the server as the login password, in
+// clear on plain FTP.
+var ErrKeyAuthFTP = errors.New("l'accesso con chiave SSH o agent SSH vale solo per SFTP: per FTP e FTPS scegli la password nelle impostazioni del sito")
+
 func dialFTP(s *Site, pass string) (Client, error) {
+	if s.Auth == AuthKey || s.Auth == AuthAgent {
+		return nil, ErrKeyAuthFTP
+	}
 	port := s.Port
 	if port == 0 {
 		port = 21
@@ -372,6 +381,14 @@ func (c *ftpClient) Replace(tmp, target string) error {
 func (c *ftpClient) SetModTime(p string, t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.conn.IsTimePreciseInList() {
+		// without MLSD the listing gives the time to the minute at best:
+		// a time set here would be listed up to a minute earlier than the
+		// local file's, and with inexact times (needsTransfer) the file
+		// would look newer here and be uploaded again at every sync. It
+		// keeps the upload time instead, which is what that rule expects.
+		return errors.New("times are not listed exactly: not set")
+	}
 	if !c.conn.IsSetTimeSupported() {
 		return errors.New("MFMT not supported")
 	}

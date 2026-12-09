@@ -21,9 +21,11 @@ const S = {
 };
 
 // Per-tab state lives on tab objects; S.site, S.cwd… read the active tab.
-const blankTab = () => ({ key: Math.random().toString(36).slice(2), site: null, root: '/', cwd: '/', entries: [], sel: new Set(), anchor: null, loading: false, error: '', stale: false });
+// anchor is where a Shift selection starts, cursor the row the arrows move
+// from. navTo is the folder a listing is running for.
+const blankTab = () => ({ key: Math.random().toString(36).slice(2), site: null, root: '/', cwd: '/', entries: [], sel: new Set(), anchor: null, cursor: null, loading: false, error: '', stale: false, navTo: null, refreshAfter: false });
 S.cur = blankTab();
-for (const k of ['site', 'root', 'cwd', 'entries', 'sel', 'anchor', 'loading']) {
+for (const k of ['site', 'root', 'cwd', 'entries', 'sel', 'anchor', 'cursor', 'loading']) {
   Object.defineProperty(S, k, { get: () => S.cur[k], set: (v) => { S.cur[k] = v; } });
 }
 
@@ -228,7 +230,10 @@ $('#tree').addEventListener('contextmenu', (e) => {
   }
 });
 
-// drag sites onto folders
+// drag sites onto folders. With the WebView's own drop off (main.go) the page
+// never gets the drop event: Wails reports the drop as a file drop with an
+// empty path (OnFileDrop below), and siteDropped gets the element under the
+// pointer. "Sposta in cartella…" in the context menu does the same.
 let dragSite = null;
 $('#tree').addEventListener('dragstart', (e) => {
   const s = e.target.closest('.site');
@@ -243,18 +248,27 @@ $('#tree').addEventListener('dragover', (e) => {
   document.querySelectorAll('.tree-row.drop').forEach((x) => x.classList.remove('drop'));
   e.target.closest('.folder')?.classList.add('drop');
 });
-$('#tree').addEventListener('dragend', () => { dragSite = null; document.querySelectorAll('.drop').forEach((x) => x.classList.remove('drop')); });
-$('#tree').addEventListener('drop', async (e) => {
-  e.preventDefault();
-  const f = e.target.closest('.folder');
-  const over = e.target.closest('.site'); // dropped on a site: into its folder
-  const id = dragSite; dragSite = null;
-  document.querySelectorAll('.drop').forEach((x) => x.classList.remove('drop'));
-  if (!id) return;
-  const folder = f ? f.dataset.folder : over ? (S.store.sites.find((x) => x.id === over.dataset.site)?.folder || '') : '';
-  await Go.MoveSite(id, folder);
-  loadStore();
+$('#tree').addEventListener('dragend', () => {
+  document.querySelectorAll('.tree-row.drop').forEach((x) => x.classList.remove('drop'));
+  // the drop can be reported after dragend: the site is forgotten a bit later
+  const id = dragSite;
+  setTimeout(() => { if (dragSite === id) dragSite = null; }, 2000);
 });
+$('#tree').addEventListener('drop', (e) => { e.preventDefault(); siteDropped(e.target); });
+
+async function siteDropped(el) {
+  const id = dragSite;
+  dragSite = null;
+  document.querySelectorAll('.tree-row.drop').forEach((x) => x.classList.remove('drop'));
+  if (!id || !el?.closest('#tree')) return;
+  const f = el.closest('.folder');
+  const over = el.closest('.site'); // dropped on a site: into its folder
+  const folder = f ? f.dataset.folder : over ? (S.store.sites.find((x) => x.id === over.dataset.site)?.folder || '') : '';
+  const site = S.store.sites.find((x) => x.id === id);
+  if (!site || (site.folder || '') === folder) return;
+  try { await Go.MoveSite(id, folder); } catch (e) { toast(errMsg(e), true); }
+  loadStore();
+}
 
 $('#bNewSite').onclick = () => editSiteDialog({});
 $('#bNewFolder').onclick = newFolder;
@@ -308,7 +322,7 @@ function activate(t) {
   S.cur = t;
   S.editingPath = false;
   renderTabs(); renderTree(); renderTop(); renderToolbar(); renderFiles();
-  if (t.stale && t.site && S.connected.has(t.site.id)) { t.stale = false; navigateTab(t, t.cwd); }
+  if (t.stale && t.site && S.connected.has(t.site.id)) { t.stale = false; refreshTab(t); }
 }
 
 function tabFor(siteId) { return S.tabs.find((t) => t.site?.id === siteId); }
@@ -339,7 +353,8 @@ async function openSite(id, password = '', remember = false, force = false) {
     S.connected.add(id);
     await navigateTab(t, S.history[id] || t.root, true);
     if (password && remember) loadStore();
-    if (!site.localPath && !site.backupAsked) backupDialog(site);
+    const now = S.store.sites.find((s) => s.id === id) || site;
+    if (!now.localPath && !now.backupAsked && !backupShown.has(id)) backupDialog(now);
   } catch (e) {
     t.loading = false;
     if (!S.tabs.includes(t)) return; // closed while connecting
@@ -361,9 +376,15 @@ async function openSite(id, password = '', remember = false, force = false) {
 
 // backupDialog is shown the first time a site connects: it suggests a local
 // folder where files opened for editing are kept as a backup. Optional.
+// backupShown remembers it for this session too: a loadStore that read the
+// sites before SetBackupFolder saved would bring back backupAsked false.
+const backupShown = new Set();
 async function backupDialog(site) {
-  site.backupAsked = true;
-  await Go.SetBackupFolder(site.id, '');
+  backupShown.add(site.id);
+  const mark = () => S.store.sites.forEach((x) => { if (x.id === site.id) x.backupAsked = true; });
+  mark();
+  try { await Go.SetBackupFolder(site.id, ''); } catch (e) { toast(errMsg(e), true); }
+  mark();
   const def = await Go.DefaultBackupDir(site.id);
   dialog('Copia locale dei file modificati', `
     <p>Vuoi tenere in locale una copia dei file che modifichi su <b>${esc(site.name)}</b>? Ogni file aperto in modifica verrà salvato in questa cartella, con lo stesso percorso che ha sul server, e resterà anche dopo la chiusura.</p>
@@ -403,23 +424,59 @@ async function navigateTab(t, path, fallback = false) {
   // only the last listing asked for counts: an older one (a refresh after a
   // transfer) answering late must not take the tab back to its folder
   const seq = (t.navSeq = (t.navSeq || 0) + 1);
+  t.navTo = path;
   t.loading = true;
   if (S.cur === t) renderFiles();
   try {
     const list = await Go.List(id, path);
     if (seq !== t.navSeq) return;
-    t.cwd = path; t.entries = list; t.sel = new Set(); t.anchor = null; t.error = '';
+    if (path === t.cwd) keepSelection(t, list);
+    else { t.sel = new Set(); t.anchor = null; t.cursor = null; }
+    t.cwd = path; t.entries = list; t.error = '';
     S.history[id] = path; localStorage.setItem('lastPaths', JSON.stringify(S.history));
   } catch (e) {
     if (seq !== t.navSeq) return;
     if (fallback && path !== t.root) return navigateTab(t, t.root);
     toast(errMsg(e), true);
   }
+  t.navTo = null;
   t.loading = false;
   if (S.cur === t) { renderToolbar(); renderFiles(); }
+  if (t.refreshAfter) { // asked for while this listing ran
+    t.refreshAfter = false;
+    if (S.cur === t) refreshTab(t); else t.stale = true;
+  }
 }
+
+// keepSelection carries the selection over a new listing of the same folder,
+// by name: a refresh must not leave Scarica or Elimina with nothing to act on.
+function keepSelection(t, list) {
+  const nameOf = new Map(t.entries.map((e) => [e.path, e.name]));
+  const pathOf = new Map(list.map((e) => [e.name, e.path]));
+  const names = new Set([...t.sel].map((p) => nameOf.get(p)));
+  t.sel = new Set(list.filter((e) => names.has(e.name)).map((e) => e.path));
+  t.anchor = pathOf.get(nameOf.get(t.anchor)) ?? null;
+  t.cursor = pathOf.get(nameOf.get(t.cursor)) ?? null;
+}
+
+// refreshTab lists the tab's folder again. While the tab is going to another
+// folder its cwd is still the old one: listing that would cancel the
+// navigation and take the tab back, so the refresh waits for it instead.
+function refreshTab(t) {
+  if (t.navTo != null && t.navTo !== t.cwd) { t.refreshAfter = true; return; }
+  return navigateTab(t, t.cwd);
+}
+
+// refreshFolder lists dir again in the site's tabs that show it.
+function refreshFolder(siteId, dir) {
+  for (const t of S.tabs) {
+    if (t.site?.id !== siteId || t.cwd !== dir) continue;
+    if (t === S.cur) refreshTab(t); else t.stale = true;
+  }
+}
+
 const navigate = (path, fallback) => navigateTab(S.cur, path, fallback);
-const refresh = () => navigate(S.cwd);
+const refresh = () => refreshTab(S.cur);
 
 function renderTabs() {
   const bar = $('#tabbar');
@@ -508,6 +565,9 @@ async function action(a, arg) {
   const s = S.site;
   if (!s) return;
   const sel = selected();
+  // the folder is taken now: a dialog or a picker may stay open while the
+  // user switches tab, and its action is still for this site and folder
+  const dir = S.cwd;
   try {
     switch (a) {
       case 'up': return navigate(parentOf(S.cwd));
@@ -518,8 +578,8 @@ async function action(a, arg) {
         if (!e) return;
         return e.isDir ? navigate(e.path) : action('edit', e);
       }
-      case 'upload': { const p = await Go.PickUpload(false); if (p.length) await queueUpload(s, p, S.cwd); return; }
-      case 'uploadFolder': { const p = await Go.PickUpload(true); if (p.length) await queueUpload(s, p, S.cwd); return; }
+      case 'upload': { const p = await Go.PickUpload(false); if (p.length) await queueUpload(s, p, dir); return; }
+      case 'uploadFolder': { const p = await Go.PickUpload(true); if (p.length) await queueUpload(s, p, dir); return; }
       case 'download': if (sel.length) await queueDownload(s, sel.map((e) => e.path), ''); return;
       case 'downloadTo': {
         if (!sel.length) return;
@@ -539,17 +599,18 @@ async function action(a, arg) {
         return await openEdit(s.id, e.path);
       }
       case 'mkdir':
-        return promptDialog('Nuova cartella', 'Nome', '', async (v) => { await Go.Mkdir(s.id, joinPath(S.cwd, v)); refresh(); });
+        return promptDialog('Nuova cartella', 'Nome', '', async (v) => { await Go.Mkdir(s.id, joinPath(dir, v)); refreshFolder(s.id, dir); });
       case 'newfile':
-        return promptDialog('Nuovo file', 'Nome', '', async (v) => { await Go.NewFile(s.id, joinPath(S.cwd, v)); await refresh(); });
+        return promptDialog('Nuovo file', 'Nome', '', async (v) => { await Go.NewFile(s.id, joinPath(dir, v)); refreshFolder(s.id, dir); });
       case 'rename': {
         const e = sel[0];
         if (!e) return;
-        return promptDialog('Rinomina', 'Nuovo nome', e.name, async (v) => { await Go.Rename(s.id, e.path, joinPath(parentOf(e.path), v)); refresh(); });
+        return promptDialog('Rinomina', 'Nuovo nome', e.name, async (v) => { await Go.Rename(s.id, e.path, joinPath(parentOf(e.path), v)); refreshFolder(s.id, dir); });
       }
       case 'chmod': {
         const e = sel[0];
-        return promptDialog('Permessi', 'Ottale (es. 644, 755)', '', async (v) => { await Go.Chmod(s.id, e.path, v); refresh(); });
+        if (!e) return;
+        return promptDialog('Permessi', 'Ottale (es. 644, 755)', '', async (v) => { await Go.Chmod(s.id, e.path, v); refreshFolder(s.id, dir); });
       }
       case 'copyPath': {
         await navigator.clipboard.writeText(sel.map((e) => e.path).join('\n'));
@@ -561,7 +622,7 @@ async function action(a, arg) {
         const dirs = sel.some((e) => e.isDir);
         return confirmDialog(`Eliminare ${what}?`, dirs ? 'Le cartelle verranno eliminate con tutto il loro contenuto. Non si può annullare.' : 'Non si può annullare.', 'Elimina', async () => {
           await Go.Delete(s.id, sel.map((e) => e.path));
-          refresh();
+          refreshFolder(s.id, dir);
         });
       }
     }
@@ -701,20 +762,29 @@ async function syncDialog(site) {
 
   async function preview(o) {
     const r = req(o);
+    planned = null;
     $('#y_res', o).innerHTML = '<div class="nothing">Confronto in corso…</div>';
-    const p = await Go.SyncPlan(r);
+    let p;
+    try {
+      p = await Go.SyncPlan(r);
+    } catch (e) {
+      $('#y_res', o).innerHTML = ''; // the error is shown by the dialog
+      throw e;
+    }
     planned = r;
     const verb = { upload: ['upload', 'carica'], download: ['download', 'scarica'], 'delete-remote': ['trash', 'elimina dal server'], 'delete-local': ['trash', 'elimina in locale'], 'mkdir-remote': ['folderPlus', 'crea cartella'], 'mkdir-local': ['folderPlus', 'crea cartella'] };
     // every deletion is listed, first: the sync deletes only what was shown
     const dels = p.items.filter((i) => i.action.startsWith('delete'));
     const copies = p.items.filter((i) => i.action === 'upload' || i.action === 'download');
+    // folders renamed on the server changing only the case take the new name
+    const renames = p.items.filter((i) => i.action === 'mkdir-local' && i.reason);
     const row = (i) => `
       <div class="pl ${i.action.startsWith('delete') ? 'del' : ''}">${icon(verb[i.action][0], 'sm')}<span class="pr">${esc(i.rel)}</span><span class="muted">${esc(i.reason || '')}${i.size ? ' · ' + fmtSize(i.size) : ''}</span></div>`;
-    const rows = dels.map(row).join('') + copies.slice(0, 300).map(row).join('')
+    const rows = dels.map(row).join('') + renames.map(row).join('') + copies.slice(0, 300).map(row).join('')
       + (copies.length > 300 ? `<div class="pl muted">… e altri ${copies.length - 300} file da ${r.direction === 'up' ? 'caricare' : 'scaricare'}</div>` : '');
-    $('#y_res', o).innerHTML = p.transfers + p.deletes === 0
+    $('#y_res', o).innerHTML = p.transfers + p.deletes + renames.length === 0
       ? '<div class="plan-sum ok">Già sincronizzato: nessuna differenza.</div>'
-      : `<div class="plan-sum">${p.transfers} file da ${r.direction === 'up' ? 'caricare' : 'scaricare'} (${fmtSize(p.bytes)})${p.deletes ? ` · <b class="danger-t">${p.deletes} da eliminare</b>` : ''}</div><div class="plan">${rows}</div>`;
+      : `<div class="plan-sum">${p.transfers} file da ${r.direction === 'up' ? 'caricare' : 'scaricare'} (${fmtSize(p.bytes)})${renames.length ? ` · ${renames.length} ${renames.length === 1 ? 'cartella da rinominare' : 'cartelle da rinominare'}` : ''}${p.deletes ? ` · <b class="danger-t">${p.deletes} da eliminare</b>` : ''}</div><div class="plan">${rows}</div>`;
   }
 }
 
@@ -786,9 +856,12 @@ $('#files').addEventListener('click', (e) => {
   selectRow(tr.dataset.p, e);
 });
 
+// selectRow selects like the Finder. With Shift the range goes from the anchor,
+// which stays put, to p; the cursor always moves to p, and the arrow keys
+// start from it.
 function selectRow(p, e) {
   const list = sorted().map((x) => x.path);
-  if (e.shiftKey && S.anchor) {
+  if (e.shiftKey && S.anchor && list.includes(S.anchor)) {
     const [a, b] = [list.indexOf(S.anchor), list.indexOf(p)].sort((x, y) => x - y);
     if (!e.metaKey) S.sel.clear();
     list.slice(a, b + 1).forEach((x) => S.sel.add(x));
@@ -799,6 +872,7 @@ function selectRow(p, e) {
     S.sel = new Set([p]);
     S.anchor = p;
   }
+  S.cursor = p;
   paintSelection(); renderToolbar();
 }
 
@@ -813,7 +887,7 @@ $('#files').addEventListener('contextmenu', (e) => {
   if (!S.site || !S.connected.has(S.site.id)) return;
   let tr = e.target.closest('tr.row');
   if (tr?.dataset.up) { tr = null; S.sel.clear(); paintSelection(); renderToolbar(); }
-  if (tr && !S.sel.has(tr.dataset.p)) { S.sel = new Set([tr.dataset.p]); S.anchor = tr.dataset.p; paintSelection(); renderToolbar(); }
+  if (tr && !S.sel.has(tr.dataset.p)) { S.sel = new Set([tr.dataset.p]); S.anchor = S.cursor = tr.dataset.p; paintSelection(); renderToolbar(); }
   const sel = selected();
   const one = sel.length === 1 ? sel[0] : null;
   const ro = S.site.readOnly;
@@ -867,39 +941,74 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
     if (!list.length) return;
-    let i = list.findIndex((x) => x.path === S.anchor);
+    let i = list.findIndex((x) => x.path === (S.cursor ?? S.anchor));
     i = e.key === 'ArrowDown' ? Math.min(list.length - 1, i + 1) : Math.max(0, i - 1);
     selectRow(list[i].path, { shiftKey: e.shiftKey });
-    document.querySelector('tr.row.sel')?.scrollIntoView({ block: 'nearest' });
+    document.querySelector(`#files tr.row[data-p="${CSS.escape(list[i].path)}"]`)?.scrollIntoView({ block: 'nearest' });
   } else if (e.key === 'Backspace') { e.preventDefault(); action('up'); }
 });
 
-// drop from Finder
+// drop from Finder. Wails reports every drop in the window, wherever it lands:
+// only one on the file list, with no dialog open, is an upload. A key dragged
+// onto "Chiave privata", a folder onto a dialog's path field or a file onto
+// the sidebar must not end up on the server.
+const canDropHere = (el) => !!(el?.closest('#files') && !document.querySelector('.overlay') && S.site && S.connected.has(S.site.id));
+// dropRow is the row of the folder (or "..") a drop at el goes into; null for
+// the folder shown
+function dropRow(el) {
+  const row = el?.closest('tr.row');
+  if (!row) return null;
+  if (row.dataset.up) return row;
+  return S.entries.find((e) => e.path === row.dataset.p)?.isDir ? row : null;
+}
+const clearDropMarks = () => { $('#files').classList.remove('dropping'); document.querySelectorAll('#files tr.row.drop').forEach((x) => x.classList.remove('drop')); };
+
 OnFileDrop((x, y, paths) => {
-  $('#files').classList.remove('dropping');
-  if (!S.site || !S.connected.has(S.site.id) || !paths?.length) return;
-  let target = S.cwd;
-  const row = document.elementFromPoint(x, y)?.closest('tr.row');
-  if (row?.dataset.up) target = parentOf(S.cwd);
-  else if (row) {
-    const en = S.entries.find((e) => e.path === row.dataset.p);
-    if (en?.isDir) target = en.path;
-  }
-  queueUpload(S.site, paths, target).catch((e) => toast(errMsg(e), true));
+  clearDropMarks();
+  const el = document.elementFromPoint(x, y);
+  // in-page drags come here too, with an empty path: a site moved in the sidebar
+  const files = (paths || []).filter((p) => p && p !== '/');
+  if (!files.length) { siteDropped(el); return; }
+  if (!canDropHere(el)) return;
+  const row = dropRow(el);
+  const target = !row ? S.cwd : row.dataset.up ? parentOf(S.cwd) : row.dataset.p;
+  queueUpload(S.site, files, target).catch((e) => toast(errMsg(e), true));
 }, false);
-addEventListener('dragenter', (e) => { if (e.dataTransfer?.types?.includes('Files')) $('#files').classList.add('dropping'); });
-addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('#files').classList.remove('dropping'); });
+addEventListener('dragover', (e) => {
+  if (!e.dataTransfer?.types?.includes('Files')) return;
+  const ok = canDropHere(e.target);
+  $('#files').classList.toggle('dropping', ok);
+  const row = ok ? dropRow(e.target) : null;
+  document.querySelectorAll('#files tr.row.drop').forEach((x) => { if (x !== row) x.classList.remove('drop'); });
+  row?.classList.add('drop');
+});
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) clearDropMarks(); });
 
 // ---------------------------------------------------------------- bottom panel
 function switchPanel(t) { S.tab = t; renderBottom(); }
 
+const queueLabel = () => {
+  const active = [...S.jobs.values()].filter((j) => j.status === 'queued' || j.status === 'running').length;
+  return 'Coda' + (active ? ` (${active})` : '');
+};
+const editsLabel = () => 'File in modifica' + (S.edits.size ? ` (${S.edits.size})` : '');
+
+// bottomCounts updates the counters of the panel tabs in place, for a change
+// to the list that is not shown: rebuilding the panel would swallow clicks on
+// it ("Smetti di sincronizzare", "Riapri", the tabs themselves).
+function bottomCounts() {
+  const q = $('#tabs [data-t="queue"]'), ed = $('#tabs [data-t="edits"]');
+  if (!q || !ed) return renderBottom();
+  if (q.textContent !== queueLabel()) q.textContent = queueLabel();
+  if (ed.textContent !== editsLabel()) ed.textContent = editsLabel();
+}
+
 function renderBottom() {
   const jobs = [...S.jobs.values()];
-  const active = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
   const edits = [...S.edits.values()];
   $('#tabs').innerHTML = `
-    <span class="tab ${S.tab === 'queue' ? 'on' : ''}" data-t="queue">Coda${active ? ` (${active})` : ''}</span>
-    <span class="tab ${S.tab === 'edits' ? 'on' : ''}" data-t="edits">File in modifica${edits.length ? ` (${edits.length})` : ''}</span>
+    <span class="tab ${S.tab === 'queue' ? 'on' : ''}" data-t="queue">${queueLabel()}</span>
+    <span class="tab ${S.tab === 'edits' ? 'on' : ''}" data-t="edits">${editsLabel()}</span>
     <span class="spacer"></span>
     ${S.tab === 'queue' && jobs.some((j) => !['queued', 'running'].includes(j.status)) ? '<button class="btn ghost" data-b="clear">Pulisci completati</button>' : ''}`;
   const p = $('#panel');
@@ -911,10 +1020,11 @@ function renderBottom() {
       const sync = j.direction.startsWith('sync');
       const src = sync ? `Sincronizza ${baseName(j.direction === 'sync-up' ? j.local : j.remote)}` : j.direction === 'upload' ? baseName(j.local) : baseName(j.remote);
       const dst = (j.direction === 'upload' || j.direction === 'sync-up') ? `${j.siteName}:${j.remote}` : j.local;
-      return `<div class="job ${j.status}" data-j="${j.id}" title="${esc(j.error || '')}">
+      const err = j.error ? errMsg(j.error) : '';
+      return `<div class="job ${j.status}" data-j="${j.id}" title="${esc(err)}">
         <span class="jic">${icon(j.direction.startsWith('sync') ? 'sync' : j.direction === 'upload' ? 'upload' : 'download')}</span>
         <div class="what"><div>${esc(src)}${j.totalFiles > 1 ? ` <span class="muted">· ${j.files}/${j.totalFiles} file</span>` : ''}</div>
-          <div class="small">${j.status === 'failed' ? esc(j.error) : '→ ' + esc(dst)}</div></div>
+          <div class="small">${j.status === 'failed' ? esc(err) : '→ ' + esc(dst)}</div></div>
         <div class="bar"><i style="width:${pct}%"></i></div>
         <div class="st">${st}</div>
         <div class="acts">
@@ -926,7 +1036,7 @@ function renderBottom() {
   } else {
     if (!edits.length) { p.innerHTML = '<div class="nothing">Nessun file in modifica. Doppio clic su un file per aprirlo nell\'editor: ogni salvataggio viene caricato automaticamente.</div>'; return; }
     p.innerHTML = edits.map((s) => {
-      const st = s.state === 'uploading' ? 'Caricamento…' : s.state === 'error' ? 'Errore: ' + esc(s.error) : s.uploads ? `Caricato ${s.uploads}× · ultimo ${new Date(s.lastUpload).toLocaleTimeString('it-IT')}` : 'In attesa di salvataggi';
+      const st = s.state === 'uploading' ? 'Caricamento…' : s.state === 'error' ? 'Errore: ' + esc(errMsg(s.error)) : s.uploads ? `Caricato ${s.uploads}× · ultimo ${new Date(s.lastUpload).toLocaleTimeString('it-IT')}` : 'In attesa di salvataggi';
       return `<div class="job ${s.state === 'error' ? 'failed' : ''}" data-ed="${s.id}">
         <span class="jic">${icon('edit')}</span>
         <div class="what"><div>${esc(baseName(s.remote))}</div><div class="small">${esc(s.siteName)}:${esc(s.remote)}</div></div>
@@ -954,7 +1064,7 @@ $('#panel').addEventListener('click', async (e) => {
   const ed = S.edits.get(e.target.closest('[data-ed]')?.dataset.ed);
   if (b === 'cancel') Go.CancelJob(j.id);
   if (b === 'retry') Go.RetryJob(j.id);
-  if (b === 'reveal') Go.RevealLocal(j.local + '/' + baseName(j.remote));
+  if (b === 'reveal') Go.RevealLocal(j.local + '/' + baseName(j.remote)).catch((err) => toast(errMsg(err), true));
   if (b === 'edreveal') Go.RevealLocal(ed.local).catch((err) => toast(errMsg(err), true));
   if (b === 'reopen') openEdit(ed.siteId, ed.remote).catch((err) => toast(errMsg(err), true));
   if (b === 'stop') {
@@ -986,7 +1096,7 @@ let refreshTimer = 0;
 function refreshCurrent(t) {
   const wait = 500 - (Date.now() - lastRefresh);
   clearTimeout(refreshTimer);
-  const go = () => { lastRefresh = Date.now(); if (S.tabs.includes(t)) navigateTab(t, t.cwd); };
+  const go = () => { lastRefresh = Date.now(); if (S.tabs.includes(t)) refreshTab(t); };
   if (wait <= 0) go(); else refreshTimer = setTimeout(go, wait);
 }
 
@@ -1007,21 +1117,22 @@ EventsOn('job', (j) => {
   const prev = S.jobs.get(j.id);
   S.jobs.set(j.id, j);
   const progress = prev?.status === 'running' && j.status === 'running' && (j.totalFiles > 1) === (prev.totalFiles > 1);
-  if (!progress || !progressRow(j)) renderBottom();
+  if (S.tab !== 'queue') bottomCounts();
+  else if (!progress || !progressRow(j)) renderBottom();
   if (j.status === 'done' && prev?.status !== 'done' && (j.direction === 'upload' || j.direction === 'sync-up')) {
     for (const t of S.tabs) {
       if (t.site?.id !== j.siteId) continue;
       if (t === S.cur) refreshCurrent(t); else t.stale = true;
     }
   }
-  if (j.status === 'failed' && prev?.status !== 'failed') toast(`Trasferimento fallito: ${j.error}`, true);
+  if (j.status === 'failed' && prev?.status !== 'failed') toast(`Trasferimento fallito: ${errMsg(j.error)}`, true);
 });
 EventsOn('edit', (s) => {
   const prev = S.edits.get(s.id);
   S.edits.set(s.id, s);
-  renderBottom();
+  if (S.tab === 'edits') renderBottom(); else bottomCounts();
   if (s.uploads > (prev?.uploads || 0)) toast(`${baseName(s.remote)} caricato sul server`);
-  if (s.state === 'error' && prev?.state !== 'error') toast(`Errore caricando ${baseName(s.remote)}: ${s.error}`, true);
+  if (s.state === 'error' && prev?.state !== 'error') toast(`Errore caricando ${baseName(s.remote)}: ${errMsg(s.error)}`, true);
 });
 
 // ---------------------------------------------------------------- menus & dialogs
@@ -1041,7 +1152,11 @@ function menu(e, items) {
   m.style.top = Math.min(e.clientY, innerHeight - r.height - 6) + 'px';
   m.onclick = (ev) => {
     const i = ev.target.closest('[data-i]')?.dataset.i;
-    if (i != null) { m.remove(); fns[i](); }
+    if (i == null) return;
+    m.remove();
+    // an item that fails (Duplica…) says so instead of doing nothing
+    const fail = (err) => toast(errMsg(err), true);
+    try { fns[i]()?.catch?.(fail); } catch (err) { fail(err); }
   };
   setTimeout(() => addEventListener('mousedown', function close(ev) { if (!m.contains(ev.target)) { m.remove(); removeEventListener('mousedown', close); } }));
 }
@@ -1059,6 +1174,7 @@ function dialog(title, bodyHtml, buttons, onMount) {
     if (!b.fn) return close();
     busy = true;
     o.querySelectorAll('.foot .btn').forEach((x) => (x.disabled = true));
+    $('#dlgErr', o).textContent = ''; // an error of an earlier try is old news
     try {
       const keep = await b.fn(o);
       if (keep !== true) close();
@@ -1186,6 +1302,10 @@ async function editSiteDialog(site) {
   $('#f_auth', o).value = s.auth || 'password';
   const sync = () => {
     const sftp = $('#f_protocol', o).value === 'sftp';
+    // SSH key and agent are for SFTP only: on FTP the key's passphrase would
+    // be sent as the password
+    o.querySelectorAll('#f_auth option[value="key"], #f_auth option[value="agent"]').forEach((x) => { x.disabled = !sftp; x.hidden = !sftp; });
+    if (!sftp && ['key', 'agent'].includes($('#f_auth', o).value)) $('#f_auth', o).value = 'password';
     const auth = $('#f_auth', o).value;
     o.querySelectorAll('.keyrow').forEach((x) => (x.style.display = sftp && auth === 'key' ? '' : 'none'));
     o.querySelectorAll('.ftprow').forEach((x) => (x.style.display = sftp ? 'none' : ''));
@@ -1210,6 +1330,13 @@ async function editSiteDialog(site) {
       noHistory: !c('history'),
     };
     delete out.path; delete out.hasPassword;
+    // the local folder may have been set while the dialog was open (the
+    // first-connect prompt, a sync): unless it was changed here, the one
+    // saved now stays. The other fields the dialog does not show are kept by
+    // SaveSite.
+    if (s.id && out.localPath === (s.localPath || '')) {
+      try { out.localPath = (await Go.GetSite(s.id)).localPath || ''; } catch (_) { /* gone: SaveSite adds it back as is */ }
+    }
     const saved = await Go.SaveSite(out, $('#f_pw', o).value);
     if (out.folder) { S.open.add(out.folder.split('/')[0]); localStorage.setItem('openFolders', JSON.stringify([...S.open])); }
     await loadStore();
@@ -1290,7 +1417,7 @@ function historyDialog(site, remote) {
       await Go.HistoryRestore(site.id, remote, v.rev);
       toast(`${baseName(remote)} ripristinato sul server`);
       await load();
-      if (S.site?.id === site.id && parentOf(remote) === S.cwd) refresh();
+      refreshFolder(site.id, parentOf(remote));
     });
   }
   $('#hl', o).onclick = (e) => { const el = e.target.closest('[data-v]'); if (el) select(versions[+el.dataset.v]); };

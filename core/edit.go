@@ -298,7 +298,7 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	local, keep := editLocalPath(site, remote)
 	key := editKey(local)
 	e.mu.Lock()
-	err = e.otherOwner(key, site.ID, remote)
+	err = e.otherOwner(key, site, remote)
 	// an upload running or done while we download makes what we download
 	// older than the local copy: it must not be written over it
 	var uploadsBefore int
@@ -306,7 +306,9 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	if k := e.sessions[key]; k != nil {
 		uploadsBefore, busyBefore = k.Uploads, k.busy
 	}
-	orphanBefore := e.orphans[key] != nil
+	// otherOwner let it through: a closed session of this same file whose
+	// upload is still running
+	orphanBefore := e.orphans[key]
 	e.mu.Unlock()
 	if err != nil {
 		return EditSession{}, err
@@ -330,7 +332,9 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 		lh := sha256.Sum256(cur)
 		e.mu.Lock()
 		known := e.sessions[key]
-		stale = orphanBefore || e.orphans[key] != nil ||
+		// an orphan of another site, file or server is refused below by
+		// otherOwner: one that makes the copy stale is this file's own
+		stale = orphanBefore != nil || e.orphans[key] != nil ||
 			known != nil && (busyBefore || known.busy || known.Uploads != uploadsBefore)
 		synced := known != nil && known.hash == lh // nothing unsaved: safe to refresh
 		e.mu.Unlock()
@@ -356,24 +360,44 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	}
 
 	e.mu.Lock()
-	if err := e.otherOwner(key, site.ID, remote); err != nil { // opened meanwhile
+	if err := e.otherOwner(key, site, remote); err != nil { // opened meanwhile
 		e.mu.Unlock()
 		return EditSession{}, err
 	}
 	s, exists := e.sessions[key]
 	if !exists {
-		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Keep: keep, Opened: time.Now()}
-		e.sessions[key] = s
 		dir := filepath.Dir(local)
 		if e.dirs[dir] == 0 {
-			e.watcher.Add(dir)
+			// unwatched, no save would ever be uploaded: fail rather than
+			// leave a session that only looks alive (and count the folder
+			// only once it is watched, so the next open tries again)
+			if err := e.watcher.Add(dir); err != nil {
+				e.mu.Unlock()
+				return EditSession{}, fmt.Errorf("impossibile controllare i salvataggi di %s: %w", dir, err)
+			}
 		}
 		e.dirs[dir]++
+		s = &EditSession{ID: NewID(), SiteID: site.ID, SiteName: site.FullPath(), Remote: remote, Local: local, Keep: keep, Opened: time.Now()}
+		e.sessions[key] = s
 	}
 	prev := *s
 	if !stale || !exists {
 		s.hash = serverHash
 		s.State, s.Error = "watching", ""
+	}
+	if stale && !exists {
+		// the download may be older than the last upload of the closed
+		// session that had this copy: trusting it, a save going back to
+		// that content would not be uploaded
+		switch {
+		case e.orphans[key] != nil:
+			// still running: settle gives this session what it leaves on
+			// the server
+		case orphanBefore != nil && orphanBefore.State != "error":
+			s.hash = orphanBefore.hash // it ended meanwhile: the server has its last upload
+		default:
+			s.hash = [32]byte{} // unknown: the next save is uploaded whatever it holds
+		}
 	}
 	s.server = ServerOf(site)
 	snap := *s
@@ -441,10 +465,25 @@ func openArgs(app, local string) []string {
 	switch {
 	case app != "":
 		return []string{"-a", app, local}
-	case riskyExt[strings.ToLower(filepath.Ext(local))]:
+	case runnable(local):
 		return []string{"-t", local}
 	}
 	return []string{local}
+}
+
+// runnable reports whether macOS might run the file instead of showing it:
+// a type it runs or installs (riskyExt), a file without an extension (a
+// script such as "artisan" or "bin/console" is a Unix executable to
+// LaunchServices, opened in Terminal), or any file with an execute bit, which
+// a local copy written over an existing file keeps.
+func runnable(local string) bool {
+	base := filepath.Base(local)
+	ext := filepath.Ext(base)
+	if ext == "" || ext == "." || ext == base || riskyExt[strings.ToLower(ext)] { // ".htaccess": a name, not an extension
+		return true
+	}
+	fi, err := os.Stat(local)
+	return err == nil && fi.Mode()&0o111 != 0
 }
 
 // drop forgets a session and stops watching its folder if no other session
@@ -465,22 +504,35 @@ func (e *Editor) drop(key string, s *EditSession) {
 // otherOwner fails if local is already the copy of another file being
 // edited: two sites with the same local folder (production and staging of
 // one project) map the same remote path to the same local file, and a shared
-// session would upload the saves to the site that opened it first. Callers
-// hold e.mu.
-func (e *Editor) otherOwner(key, siteID, remote string) error {
-	s := e.sessions[key]
-	if s == nil || s.SiteID == siteID && path.Clean("/"+s.Remote) == path.Clean("/"+remote) {
-		// the same file must not be open twice under two local copies (the
-		// site's local folder was set or changed after it was opened): the
-		// older window would upload over the newer work
-		for k, o := range e.sessions {
-			if k != key && o.SiteID == siteID && path.Clean("/"+o.Remote) == path.Clean("/"+remote) {
-				return fmt.Errorf("%s è già aperto in modifica con la copia locale %s; chiudi quella modifica prima di riaprirlo", remote, o.Local)
-			}
-		}
-		return nil
+// session would upload the saves to the site that opened it first. A closed
+// session whose upload is still running (an orphan) owns its copy too, down
+// to the server it uploads to: opened over it, the copy (the closed
+// session's content) would look like the new file's own and its next save
+// would land on the other site. Callers hold e.mu.
+func (e *Editor) otherOwner(key string, site *Site, remote string) error {
+	same := func(o *EditSession) bool {
+		return o.SiteID == site.ID && path.Clean("/"+o.Remote) == path.Clean("/"+remote)
 	}
-	return fmt.Errorf("la copia locale %s è già aperta in modifica per %s:%s; chiudi quella modifica prima di aprire questo file", s.Local, s.SiteName, s.Remote)
+	if o := e.orphans[key]; o != nil && (!same(o) || o.server != ServerOf(site)) {
+		return fmt.Errorf("la copia locale %s è ancora in caricamento su %s:%s; riprova quando il caricamento è finito", o.Local, o.SiteName, o.Remote)
+	}
+	if s := e.sessions[key]; s != nil && !same(s) {
+		return fmt.Errorf("la copia locale %s è già aperta in modifica per %s:%s; chiudi quella modifica prima di aprire questo file", s.Local, s.SiteName, s.Remote)
+	}
+	// the same file must not be open twice under two local copies (the
+	// site's local folder was set or changed after it was opened): the older
+	// window would upload over the newer work
+	for k, o := range e.sessions {
+		if k != key && same(o) {
+			return fmt.Errorf("%s è già aperto in modifica con la copia locale %s; chiudi quella modifica prima di riaprirlo", remote, o.Local)
+		}
+	}
+	for k, o := range e.orphans {
+		if k != key && same(o) {
+			return fmt.Errorf("%s è ancora in caricamento dalla copia locale %s; riprova quando il caricamento è finito", remote, o.Local)
+		}
+	}
+	return nil
 }
 
 func (e *Editor) Sessions() []EditSession {
@@ -497,6 +549,8 @@ func (e *Editor) Sessions() []EditSession {
 // lives in the site's local folder or holds changes the server does not have
 // (an upload failed or has not run yet): such a copy is the only one of the
 // user's work, so it is kept and its path returned.
+// A session closed while uploading becomes an orphan: its upload goes on,
+// with the saves made before closing, and a failure is reported (settle).
 func (e *Editor) Close(id string) (kept string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -505,11 +559,14 @@ func (e *Editor) Close(id string) (kept string) {
 			if !s.Keep {
 				if data, err := os.ReadFile(s.Local); err == nil && sha256.Sum256(data) != s.hash {
 					kept = s.Local
-				} else {
+				} else if !s.busy { // the running upload still reads it
 					os.Remove(s.Local)
 				}
 			}
 			if s.busy {
+				if s.timer != nil && s.timer.Stop() {
+					s.dirty = true // saved just before closing: uploaded too
+				}
 				e.orphans[k] = s // its upload completes, then lets the key go
 			}
 			e.drop(k, s)
@@ -569,57 +626,109 @@ func (e *Editor) upload(local string) {
 	s.busy = true
 	e.mu.Unlock()
 	for {
-		e.uploadOnce(key, s)
+		err := e.uploadOnce(key, s)
 		e.mu.Lock()
-		if e.sessions[key] != s {
-			// closed meanwhile (and maybe reopened: that session is not
-			// this one, and its saves waited for this upload)
-			s.busy = false
-			if e.orphans[key] == s {
-				delete(e.orphans, key)
-				if ns := e.sessions[key]; ns != nil && ns.dirty && !ns.busy {
-					ns.dirty = false
-					go e.upload(ns.Local)
-				}
+		if e.sessions[key] == s {
+			if !s.dirty {
+				s.busy = false
+				e.mu.Unlock()
+				return
 			}
+			s.dirty = false
 			e.mu.Unlock()
-			return
+			continue
 		}
-		if !s.dirty {
-			s.busy = false
+		// closed meanwhile. A save made before closing is still uploaded,
+		// unless the file was reopened: settle hands it to that session.
+		if e.orphans[key] == s && e.sessions[key] == nil && err == nil && s.dirty {
+			s.dirty = false
 			e.mu.Unlock()
-			return
+			continue
 		}
-		s.dirty = false
+		s.busy = false
+		var report *EditSession
+		if e.orphans[key] == s {
+			delete(e.orphans, key)
+			report = e.settle(key, s, err)
+		}
 		e.mu.Unlock()
+		if report != nil {
+			e.emit(*report)
+		}
+		return
 	}
 }
 
-// uploadOnce uploads the current content of session s. Once s is closed it
-// no longer starts, nor reports, anything.
-func (e *Editor) uploadOnce(key string, s *EditSession) {
+// settle ends the upload of a closed session s: a session that reopened the
+// file meanwhile takes over, learning what the server now has and uploading
+// the saves that waited for this upload; with nobody left, a failure is
+// reported, since the last saves are then only in the local copy. It returns
+// the session to report, if any. Callers hold e.mu.
+func (e *Editor) settle(key string, s *EditSession, err error) *EditSession {
+	ns := e.sessions[key] // otherOwner let it open: the same file, site and server
+	if ns == nil {
+		if err == nil {
+			// a cache copy left to its upload by Close stays: a reopen still
+			// downloading relies on it being newer than what it downloads
+			return nil
+		}
+		r := *s
+		r.State = "error"
+		r.Error = fmt.Sprintf("%v; la modifica era già chiusa: le ultime modifiche sono solo nella copia locale %s", err, s.Local)
+		return &r
+	}
+	if s.dirty {
+		ns.dirty = true
+	}
+	if err == nil {
+		// what the server has now: ns.hash comes from a download that may
+		// be older, and a save going back to it would not be uploaded
+		ns.hash = s.hash
+	} else {
+		ns.hash = [32]byte{} // unknown: the next save is uploaded whatever it holds
+		if !ns.dirty && !ns.busy {
+			ns.State = "error"
+			ns.Error = fmt.Sprintf("l'ultimo salvataggio prima della riapertura non è stato caricato (%v): salva di nuovo per caricarlo", err)
+			r := *ns
+			return &r
+		}
+	}
+	if ns.dirty && !ns.busy {
+		ns.dirty = false
+		go e.upload(ns.Local)
+	}
+	return nil
+}
+
+// uploadOnce uploads the current content of session s, open or closed with
+// its upload still running (an orphan), and returns the upload's error. Only
+// an open session reports its state.
+func (e *Editor) uploadOnce(key string, s *EditSession) error {
 	e.mu.Lock()
-	if e.sessions[key] != s {
+	if e.sessions[key] != s && e.orphans[key] != s {
 		e.mu.Unlock()
-		return
+		return nil
 	}
 	local := s.Local
 	e.mu.Unlock()
 	data, err := os.ReadFile(local)
 	if err != nil {
-		return // file mid-replace; next event will retry
+		return nil // file mid-replace; next event will retry
 	}
 	h := sha256.Sum256(data)
 	e.mu.Lock()
-	if e.sessions[key] != s || s.hash == h {
+	open := e.sessions[key] == s
+	if !open && e.orphans[key] != s || s.hash == h {
 		e.mu.Unlock()
-		return
+		return nil
 	}
 	s.State = "uploading"
 	siteID, remote, server := s.SiteID, s.Remote, s.server
 	snap := *s
 	e.mu.Unlock()
-	e.emit(snap)
+	if open {
+		e.emit(snap)
+	}
 
 	var site *Site
 	err = func() error {
@@ -658,9 +767,10 @@ func (e *Editor) uploadOnce(key string, s *EditSession) {
 		s.LastUpload = time.Now()
 	}
 	snap = *s
-	open := e.sessions[key] == s
+	open = e.sessions[key] == s
 	e.mu.Unlock()
 	if open {
 		e.emit(snap)
 	}
+	return err
 }

@@ -78,6 +78,10 @@ type args struct {
 
 var boolFlags = map[string]bool{"with-notes": true, "dry-run": true, "if-changed": true, "skip-existing": true, "up": true, "down": true, "delete": true, "yes": true, "no-atomic": true, "recursive": true, "r": true, "password-stdin": true, "help": true, "h": true, "force": true}
 
+// valueFlags take a value: "--exclude --dry-run" must not swallow --dry-run
+// as the pattern and then run for real.
+var valueFlags = map[string]bool{"folder": true, "file": true, "depth": true, "exclude": true, "name": true, "host": true, "protocol": true, "port": true, "user": true, "remote-path": true, "local-path": true, "auth": true, "key-file": true, "limit": true, "rev": true}
+
 func parse(in []string) args {
 	a := args{flags: map[string]string{}}
 	for i := 0; i < len(in); i++ {
@@ -102,6 +106,8 @@ func parse(in []string) args {
 					}
 				}
 				a.flags[name] = v
+			} else if valueFlags[k] && (i+1 >= len(in) || strings.HasPrefix(in[i+1], "-") && len(in[i+1]) > 1) {
+				fail(fmt.Errorf("--%s needs a value (use --%s=VALUE for a value starting with -)", k, k))
 			} else if boolFlags[k] || i+1 >= len(in) {
 				a.flags[k] = "true"
 			} else {
@@ -239,6 +245,16 @@ func holdsRoot(p, root string) bool {
 	return p == "" || strings.HasPrefix(strings.TrimSuffix(root, "/")+"/", p+"/")
 }
 
+// absRemote makes p absolute for comparisons: with a relative remotePath
+// ("public_html") ".." resolves to "." (the home folder), which holds the
+// root but does not look like a parent of it. An absolute p stays as it is.
+func absRemote(home, p string) string {
+	if strings.HasPrefix(p, "/") {
+		return path.Clean(p)
+	}
+	return path.Join("/", home, p)
+}
+
 // parseBool reads an on/off value; anything else is an error, so a typo
 // never turns a protection off.
 func parseBool(v string) (bool, error) {
@@ -331,6 +347,16 @@ func cliMayChange(before, after core.Site, hasPassword bool) error {
 		return errors.New("switching to plain FTP (unencrypted) can only be done in the FTPort app")
 	case !before.NoHistory && after.NoHistory:
 		return fmt.Errorf("turning the history off %s", app)
+	}
+	return nil
+}
+
+// validAuth refuses SSH key or agent authentication on FTP/FTPS: the secret
+// saved for such a site is a key's passphrase, which FTP would send as the
+// password.
+func validAuth(s core.Site) error {
+	if s.Protocol != core.ProtoSFTP && (s.Auth == core.AuthKey || s.Auth == core.AuthAgent) {
+		return fmt.Errorf("auth=%s works only with protocol sftp", s.Auth)
 	}
 	return nil
 }
@@ -515,7 +541,7 @@ func main() {
 		if len(a.pos) > 2 {
 			local = a.pos[2]
 		}
-		local, _ = filepath.Abs(local)
+		local, _ = filepath.Abs(core.ExpandHome(local))
 		var bytes int64
 		var files int
 		err := core.Download(ctx, c, remote, local, opts(a), func(d, t int64, df, tf int, cur string) { bytes, files = d, df })
@@ -528,7 +554,7 @@ func main() {
 		need(a, 2, "put <site> <local> [remote]")
 		s, c := connect(a.pos[0])
 		defer c.Close()
-		local, _ := filepath.Abs(a.pos[1])
+		local, _ := filepath.Abs(core.ExpandHome(a.pos[1]))
 		r := ""
 		if len(a.pos) > 2 {
 			r = a.pos[2]
@@ -564,7 +590,7 @@ func main() {
 		}
 		s, c := connect(a.pos[0])
 		defer c.Close()
-		local, _ := filepath.Abs(a.pos[1])
+		local, _ := filepath.Abs(core.ExpandHome(a.pos[1])) // a quoted "~/x" too
 		remote := core.ResolvePath(c, s, a.pos[2])
 		var ex []string
 		if v := a.flags["exclude"]; v != "" {
@@ -610,7 +636,15 @@ func main() {
 		defer c.Close()
 		from, to := core.ResolvePath(c, s, a.pos[1]), core.ResolvePath(c, s, a.pos[2])
 		if e, err := c.Stat(to); err == nil && e.IsDir {
-			to = path.Join(to, path.Base(from))
+			// "mv Foo foo" on a server that ignores case finds Foo itself:
+			// that is a rename, not a move into it
+			taken, err := core.RenameTaken(c, from, to)
+			if err != nil {
+				fail(err)
+			}
+			if taken {
+				to = path.Join(to, path.Base(from))
+			}
 		}
 		if from == to {
 			fail(fmt.Errorf("%s: source and destination are the same", from))
@@ -635,11 +669,7 @@ func main() {
 		s, c := connect(a.pos[0])
 		defer c.Close()
 		p := core.ResolvePath(c, s, a.pos[1])
-		// compared as absolute paths: with a relative remotePath
-		// ("public_html") ".." resolves to "." (the home folder), which
-		// holds the root but does not look like a parent of it
-		abs := func(p string) string { return path.Join("/", c.Home(), p) }
-		if root := core.ResolvePath(c, s, ""); holdsRoot(abs(p), abs(root)) {
+		if root := core.ResolvePath(c, s, ""); holdsRoot(absRemote(c.Home(), p), absRemote(c.Home(), root)) {
 			fail(fmt.Errorf("refusing to delete %s: it is the site root or contains it (%s)", p, root))
 		}
 		e, err := core.Lstat(c, p)
@@ -729,6 +759,9 @@ func sites(a args) {
 				fail(err)
 			}
 		}
+		if err := validAuth(s); err != nil {
+			fail(err)
+		}
 		if s.Auth == core.AuthAsk && a.has("password-stdin") {
 			fail(fmt.Errorf("auth=ask asks for the password every time and stores none: drop --password-stdin"))
 		}
@@ -769,6 +802,9 @@ func sites(a args) {
 			}
 			if !validProto(s.Protocol) {
 				return fmt.Errorf("invalid protocol %q", s.Protocol)
+			}
+			if err := validAuth(*s); err != nil {
+				return err
 			}
 			if err := cliMayChange(before, *s, core.HasPassword(s.ID)); err != nil {
 				return err
@@ -860,12 +896,13 @@ func folders(a args) {
 }
 
 // remotePath resolves p like the file commands do, connecting only when p is
-// relative and the site has no remote path (the home folder is needed).
+// relative and the site has no absolute remote path (the home folder is
+// needed; connecting also makes a relative remote path absolute).
 func remotePath(s *core.Site, ref, p string) string {
 	switch {
 	case strings.HasPrefix(p, "/"):
 		return path.Clean(p)
-	case s.RemotePath != "":
+	case strings.HasPrefix(s.RemotePath, "/"):
 		return path.Clean(path.Join(s.RemotePath, p))
 	}
 	_, c := connect(ref)

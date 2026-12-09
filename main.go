@@ -26,6 +26,9 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 0, G: 0, B: 0, A: 0},
 		OnStartup:        app.startup,
 		OnShutdown:       app.shutdown,
+		// With the WebView's own drop off the page never gets a drop event:
+		// every drop, in-page drags included (with an empty path), arrives
+		// as wails:file-drop, handled by OnFileDrop in main.js.
 		DragAndDrop: &options.DragAndDrop{
 			EnableFileDrop:     true,
 			DisableWebViewDrop: true,

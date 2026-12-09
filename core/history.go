@@ -20,6 +20,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -277,16 +278,61 @@ func writeTree(s storer.EncodedObjectStorer, base *object.Tree, ch map[string]*h
 	return h, len(list) > 0, err
 }
 
+// treeIndex finds entries of a tree by path. It walks the tree objects
+// itself: go-git's Tree.FindEntry and Tree.Files refuse paths that would be
+// unsafe in a checkout (a ".git" folder, "git~1", control characters as in
+// the "Icon\r" files of macOS), which a server can have and writeTree
+// stores: their versions would not be found. The folders read are kept, so
+// looking up the many files of one commit reads each folder once.
+type treeIndex struct {
+	s    storer.EncodedObjectStorer
+	root *object.Tree
+	dirs map[string]map[string]*object.TreeEntry // folder path → entries by name; nil = not a folder
+}
+
+func newTreeIndex(s storer.EncodedObjectStorer, root *object.Tree) *treeIndex {
+	return &treeIndex{s: s, root: root, dirs: map[string]map[string]*object.TreeEntry{}}
+}
+
+// folder returns the entries of the folder at dir ("" for the root).
+func (x *treeIndex) folder(dir string) map[string]*object.TreeEntry {
+	if m, ok := x.dirs[dir]; ok {
+		return m
+	}
+	t := x.root
+	if dir != "" {
+		t = nil
+		parent, name := path.Split(dir)
+		if e := x.folder(strings.TrimSuffix(parent, "/"))[name]; e != nil && e.Mode == filemode.Dir {
+			t, _ = object.GetTree(x.s, e.Hash)
+		}
+	}
+	var m map[string]*object.TreeEntry
+	if t != nil {
+		m = make(map[string]*object.TreeEntry, len(t.Entries))
+		for i := range t.Entries {
+			m[t.Entries[i].Name] = &t.Entries[i]
+		}
+	}
+	x.dirs[dir] = m
+	return m
+}
+
+// find returns the entry at rel, or nil.
+func (x *treeIndex) find(rel string) *object.TreeEntry {
+	if x.root == nil || rel == "" {
+		return nil
+	}
+	dir, name := path.Split(rel)
+	return x.folder(strings.TrimSuffix(dir, "/"))[name]
+}
+
 // findEntry returns the entry at rel in t, or nil.
-func findEntry(t *object.Tree, rel string) *object.TreeEntry {
-	if t == nil || rel == "" {
+func findEntry(s storer.EncodedObjectStorer, t *object.Tree, rel string) *object.TreeEntry {
+	if t == nil {
 		return nil
 	}
-	e, err := t.FindEntry(rel)
-	if err != nil {
-		return nil
-	}
-	return e
+	return newTreeIndex(s, t).find(rel)
 }
 
 // filesAt lists the files of entry e found at rel: rel itself for a file,
@@ -300,14 +346,39 @@ func filesAt(s storer.EncodedObjectStorer, e *object.TreeEntry, rel string) ([]s
 		return nil, err
 	}
 	var out []string
-	err = t.Files().ForEach(func(f *object.File) error {
-		out = append(out, rel+"/"+f.Name)
-		return nil
-	})
-	return out, err
+	for i := range t.Entries {
+		sub, err := filesAt(s, &t.Entries[i], rel+"/"+t.Entries[i].Name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sub...)
+	}
+	return out, nil
 }
 
 const histFilesInMessage = 500
+
+// msgPath is how the path rel of the repository is written in a commit
+// message: "/" + rel, quoted when it has a control character. A line break
+// in a name would end its line early (and could fake an "FTPort-Event:"
+// line), and the "\r" of "Icon\r" would be dropped by the line scanner.
+func msgPath(rel string) string {
+	p := "/" + rel
+	if strings.IndexFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return strconv.Quote(p)
+	}
+	return p
+}
+
+// unquoteMsgPath reads a path written by msgPath.
+func unquoteMsgPath(p string) string {
+	if strings.HasPrefix(p, `"`) {
+		if u, err := strconv.Unquote(p); err == nil {
+			return u
+		}
+	}
+	return p
+}
 
 // commitChanges applies the changes that build returns (computed from the
 // current tree, under the lock) as one commit. Nothing is committed when the
@@ -487,9 +558,10 @@ func (b *HistoryBatch) commit() error {
 	return commitChanges(b.r, b.dir, b.event, summary, func(base *object.Tree) (map[string]*histEntry, []string, error) {
 		ch := map[string]*histEntry{}
 		var lines []string
+		idx := newTreeIndex(b.r.Storer, base)
 		for _, rel := range b.order {
 			e := b.changes[rel]
-			old := findEntry(base, rel)
+			old := idx.find(rel)
 			switch {
 			case e == nil && old != nil:
 				ch[rel] = nil
@@ -498,15 +570,15 @@ func (b *HistoryBatch) commit() error {
 					return nil, nil, err
 				}
 				for _, f := range files {
-					lines = append(lines, "D /"+f)
+					lines = append(lines, "D "+msgPath(f))
 				}
 			case e == nil:
 			case old == nil || old.Mode != e.mode:
 				ch[rel] = e
-				lines = append(lines, "A /"+rel)
+				lines = append(lines, "A "+msgPath(rel))
 			case old.Hash != e.hash:
 				ch[rel] = e
-				lines = append(lines, "M /"+rel)
+				lines = append(lines, "M "+msgPath(rel))
 			}
 		}
 		return ch, lines, nil
@@ -539,9 +611,9 @@ func RecordRename(c Client, from, to string) {
 	if b == nil || rf == "" || rt == "" || rf == rt || !b.repo() {
 		return
 	}
-	summary := func([]string) string { return "Rinominato: /" + rf + " → /" + rt }
+	summary := func([]string) string { return "Rinominato: " + msgPath(rf) + " → " + msgPath(rt) }
 	err := commitChanges(b.r, b.dir, HistRename, summary, func(base *object.Tree) (map[string]*histEntry, []string, error) {
-		e := findEntry(base, rf)
+		e := findEntry(b.r.Storer, base, rf)
 		if e == nil {
 			return nil, nil, nil
 		}
@@ -551,7 +623,7 @@ func RecordRename(c Client, from, to string) {
 		}
 		var lines []string
 		for _, f := range files {
-			lines = append(lines, "D /"+f, "A /"+rt+strings.TrimPrefix(f, rf))
+			lines = append(lines, "D "+msgPath(f), "A "+msgPath(rt+strings.TrimPrefix(f, rf)))
 		}
 		return map[string]*histEntry{rf: nil, rt: {hash: e.Hash, mode: e.Mode}}, lines, nil
 	})
@@ -673,7 +745,7 @@ func parseMessage(msg string) (summary, event string, files []HistoryFile, more 
 		case strings.HasPrefix(l, "FTPort-Event: "):
 			event = strings.TrimPrefix(l, "FTPort-Event: ")
 		case len(l) > 2 && l[1] == ' ' && strings.ContainsRune("AMD", rune(l[0])):
-			files = append(files, HistoryFile{Path: l[2:], Action: map[byte]string{'A': "added", 'M': "modified", 'D': "deleted"}[l[0]]})
+			files = append(files, HistoryFile{Path: unquoteMsgPath(l[2:]), Action: map[byte]string{'A': "added", 'M': "modified", 'D': "deleted"}[l[0]]})
 		case strings.HasPrefix(l, "+"):
 			fmt.Sscanf(l, "+%d", &more)
 		}
@@ -682,7 +754,7 @@ func parseMessage(msg string) (summary, event string, files []HistoryFile, more 
 }
 
 // fileAt returns the blob at rel in commit c, if there is a file there.
-func fileAt(c *object.Commit, rel string) (plumbing.Hash, bool) {
+func fileAt(s storer.EncodedObjectStorer, c *object.Commit, rel string) (plumbing.Hash, bool) {
 	if c == nil {
 		return plumbing.ZeroHash, false
 	}
@@ -690,7 +762,7 @@ func fileAt(c *object.Commit, rel string) (plumbing.Hash, bool) {
 	if err != nil {
 		return plumbing.ZeroHash, false
 	}
-	e := findEntry(t, rel)
+	e := findEntry(s, t, rel)
 	if e == nil || !e.Mode.IsFile() {
 		return plumbing.ZeroHash, false
 	}
@@ -724,10 +796,10 @@ func HistoryVersions(siteID, remote string, limit int) ([]Version, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, ok := fileAt(cur, rel)
+	h, ok := fileAt(r.Storer, cur, rel)
 	for cur != nil && (limit <= 0 || len(out) < limit) {
 		parent := firstParent(cur)
-		ph, pok := fileAt(parent, rel)
+		ph, pok := fileAt(r.Storer, parent, rel)
 		if ok != pok || h != ph {
 			summary, event, _, _ := parseMessage(cur.Message)
 			v := Version{Rev: cur.Hash.String(), Time: cur.Author.When, Event: event, Label: HistoryLabel(event), Summary: summary, Path: "/" + rel}
@@ -819,7 +891,7 @@ func HistoryContent(siteID, rev, remote string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, ok := fileAt(c, histRel(remote))
+	h, ok := fileAt(r.Storer, c, histRel(remote))
 	if !ok {
 		return nil, fmt.Errorf("%s non c'è nella versione %s", remote, c.Hash.String()[:8])
 	}
@@ -847,7 +919,10 @@ type HistoryDiffResult struct {
 
 const maxDiffLines = 5000
 
-// HistoryDiff compares remote in rev with its content in the commit before.
+// HistoryDiff compares a version of remote with the one before it. The
+// version is the one remote had in rev (the latest with an empty rev): the
+// newest commit up to rev that changed it. Most commits are about other
+// files: compared with its parent, rev itself would show no change.
 func HistoryDiff(siteID, remote, rev string) (*HistoryDiffResult, error) {
 	r, _, err := openHistory(siteID, false)
 	if err != nil {
@@ -858,15 +933,28 @@ func HistoryDiff(siteID, remote, rev string) (*HistoryDiffResult, error) {
 		return nil, err
 	}
 	rel := histRel(remote)
+	top := c.Hash.String()[:8]
+	h, ok := fileAt(r.Storer, c, rel)
+	for {
+		p := firstParent(c)
+		ph, pok := fileAt(r.Storer, p, rel)
+		if ok != pok || h != ph {
+			break // c is where the file appeared, changed or disappeared
+		}
+		if p == nil {
+			return nil, fmt.Errorf("nessuna versione di /%s registrata fino alla versione %s", rel, top)
+		}
+		c, h, ok = p, ph, pok
+	}
 	res := &HistoryDiffResult{Path: "/" + rel, Rev: c.Hash.String(), Lines: []DiffLine{}}
 	var newData, oldData []byte
-	if h, ok := fileAt(c, rel); ok {
+	if ok {
 		if newData, err = readBlob(r, h); err != nil {
 			return nil, err
 		}
 	}
 	if p := firstParent(c); p != nil {
-		if h, ok := fileAt(p, rel); ok {
+		if h, ok := fileAt(r.Storer, p, rel); ok {
 			res.Prev = p.Hash.String()
 			if oldData, err = readBlob(r, h); err != nil {
 				return nil, err
@@ -1008,7 +1096,7 @@ func HistoryRestore(c Client, site *Site, remote, rev string) error {
 	if len(short) > 8 {
 		short = short[:8]
 	}
-	b := NewHistoryBatch(site, HistRestore, "Ripristinato: "+path.Clean("/"+remote)+" (versione "+short+")")
+	b := NewHistoryBatch(site, HistRestore, "Ripristinato: "+msgPath(histRel(remote))+" (versione "+short+")")
 	b.Put(remote, data)
 	b.Commit()
 	return nil
@@ -1026,7 +1114,7 @@ func HistorySnapshot(siteID, remote, rev string) (string, error) {
 		return "", err
 	}
 	rel := histRel(remote)
-	h, ok := fileAt(c, rel)
+	h, ok := fileAt(r.Storer, c, rel)
 	if !ok {
 		return "", fmt.Errorf("%s non c'è nella versione %s", remote, c.Hash.String()[:8])
 	}
