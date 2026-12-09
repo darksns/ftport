@@ -287,7 +287,18 @@ func Lstat(c Client, p string) (Entry, error) {
 // and never followed: following one to a folder would delete the files of
 // that folder, which lives elsewhere (a shared uploads folder, public_html
 // behind www).
+// The deletion is recorded in the site's history.
 func RemoveAll(c Client, p string) error {
+	if err := removeAll(c, p); err != nil {
+		return err
+	}
+	recordDelete(c, p)
+	return nil
+}
+
+// removeAll is RemoveAll without recording, for callers that record
+// deletions together (a sync).
+func removeAll(c Client, p string) error {
 	e, err := Lstat(c, p)
 	if err != nil {
 		return err

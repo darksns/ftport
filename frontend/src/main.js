@@ -45,6 +45,12 @@ function fmtDate(s) {
   const d = new Date(s);
   return d.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' }) + ' ' + d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
 }
+// with seconds: several versions of a file can be saved in the same minute
+function fmtDateSec(s) {
+  if (!s || s.startsWith('0001')) return '';
+  const d = new Date(s);
+  return d.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' }) + ' ' + d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 const protoLabel = (p) => ({ ftp: 'FTP', ftps: 'FTPS', 'ftps-implicit': 'FTPS-I', sftp: 'SFTP' }[p] || p);
 
 
@@ -188,6 +194,7 @@ $('#tree').addEventListener('contextmenu', (e) => {
       ['Modifica…', () => editSiteDialog(site)],
       ['Duplica', async () => { await Go.DuplicateSite(site.id); loadStore(); }],
       ['Sposta in cartella…', () => moveSiteDialog(site)],
+      ['Cronologia…', () => siteHistoryDialog(site)],
       S.connected.has(site.id) ? ['Disconnetti', () => disconnect(site.id)] : null,
       '-',
       ['Elimina sito…', () => confirmDialog(`Eliminare “${site.name}”?`, 'Verrà rimossa anche la password dal Portachiavi.', 'Elimina', async () => {
@@ -451,6 +458,7 @@ function renderToolbar() {
     <button class="btn" data-a="download" title="Scarica nella cartella predefinita" ${S.sel.size ? '' : 'disabled'}>${icon('download')}<span>Scarica</span></button>
     <button class="btn" data-a="edit" title="Modifica con l'editor (si ricarica al salvataggio)" ${one && !one.isDir ? '' : 'disabled'}>${icon('edit')}<span>Modifica</span></button>
     <button class="btn" data-a="sync" title="Sincronizza una cartella locale con il server">${icon('sync')}<span>Sincronizza</span></button>
+    <button class="btn icon" data-a="history" title="Cronologia delle versioni (del file selezionato o della cartella)">${icon('history')}</button>
     <span class="sep-v"></span>
     <button class="btn icon" data-a="mkdir" title="Nuova cartella">${icon('folderPlus')}</button>
     <button class="btn icon danger" data-a="delete" title="Elimina (⌫)" ${S.sel.size ? '' : 'disabled'}>${icon('trash')}</button>`;
@@ -501,6 +509,11 @@ async function action(a, arg) {
         return;
       }
       case 'sync': return syncDialog(s);
+      case 'history': {
+        const e = arg || (sel.length === 1 ? sel[0] : null);
+        if (e && !e.isDir) return historyDialog(s, e.path);
+        return siteHistoryDialog(s, e?.isDir ? e.path : S.cwd);
+      }
       case 'edit': {
         const e = arg || sel[0];
         if (!e || e.isDir) return;
@@ -791,6 +804,8 @@ $('#files').addEventListener('contextmenu', (e) => {
     ['Scarica', () => action('download')],
     ['Scarica in…', () => action('downloadTo')],
     '-',
+    ['Cronologia…', () => action('history', one), one ? '' : 'dis'],
+    '-',
     ['Rinomina…', () => action('rename'), one && !ro ? '' : 'dis'],
     ['Permessi…', () => action('chmod'), one && !ro ? '' : 'dis'],
     ['Copia percorso', () => action('copyPath')],
@@ -803,6 +818,7 @@ $('#files').addEventListener('contextmenu', (e) => {
     ['Nuova cartella…', () => action('mkdir'), ro ? 'dis' : ''],
     ['Nuovo file…', () => action('newfile'), ro ? 'dis' : ''],
     '-',
+    ['Cronologia della cartella…', () => siteHistoryDialog(S.site, S.cwd)],
     ['Aggiorna', refresh, '', '⌘R'],
   ];
   menu(e, items);
@@ -937,6 +953,14 @@ $('#panel').addEventListener('click', async (e) => {
 });
 
 let lastRefresh = 0;
+// a version that could not be recorded; said once in a while, not per file
+let histErrAt = 0;
+EventsOn('historyError', (m) => {
+  if (Date.now() - histErrAt < 15000) return;
+  histErrAt = Date.now();
+  toast(`Storico non aggiornato: ${m}`, true);
+});
+
 EventsOn('job', (j) => {
   const prev = S.jobs.get(j.id);
   S.jobs.set(j.id, j);
@@ -1098,6 +1122,7 @@ async function editSiteDialog(site) {
       <label>Cartella remota</label><input type="text" id="f_remotePath" value="${esc(s.remotePath)}" placeholder="es. /public_html" spellcheck="false">
       <label>Cartella locale</label><div class="row2"><input type="text" id="f_localPath" value="${esc(s.localPath)}" spellcheck="false" style="flex:1"><button class="btn" type="button" id="f_pickLocal">Scegli…</button></div>
       <span></span><div class="hint">Se impostata, i file che apri in modifica vengono salvati qui (con lo stesso percorso che hanno sotto la cartella remota) e restano anche dopo la chiusura.</div>
+      <label class="chk"><input type="checkbox" id="f_history" ${s.noHistory ? '' : 'checked'}> Registra lo storico delle versioni</label>
       <h4>Sicurezza</h4>
       <span></span><div class="checks">
         <label><input type="checkbox" id="f_readOnly" ${s.readOnly ? 'checked' : ''}> Sola lettura</label>
@@ -1138,6 +1163,7 @@ async function editSiteDialog(site) {
       ...s, name: v('name'), folder: v('folder'), protocol: v('protocol'), host: v('host'), port: parseInt(v('port')) || 0,
       auth: v('auth'), user: v('user'), keyFile: v('keyFile'), remotePath: v('remotePath'), localPath: v('localPath'),
       notes: $('#f_notes', o).value, readOnly: c('readOnly'), noDelete: c('noDelete'), insecureTLS: c('insecureTLS'), disableEPSV: c('disableEPSV'),
+      noHistory: !c('history'),
     };
     delete out.path; delete out.hasPassword;
     const saved = await Go.SaveSite(out, $('#f_pw', o).value);
@@ -1145,6 +1171,117 @@ async function editSiteDialog(site) {
     await loadStore();
     if (connect || tabFor(saved.id)) openSite(saved.id, '', false, true);
   }
+}
+
+// ---------------------------------------------------------------- history
+const histOff = (site) => S.settings.history === false || site.noHistory;
+const histEmpty = (site) => (histOff(site)
+  ? 'Lo storico delle versioni è spento per questo sito (Modifica… o Impostazioni).'
+  : 'Nessuna versione registrata. FTPort ne registra una quando scarichi, carichi, sincronizzi o salvi il file in modifica.');
+
+function diffHtml(d, v) {
+  const head = `<div class="hd-head"><span>${esc(v.summary)}</span>${d.binary ? '' : `<span class="add">+${d.added}</span><span class="del">−${d.removed}</span>`}</div>`;
+  if (d.binary) return head + '<div class="nothing">File binario: differenze non mostrate. Usa “Apri questa versione”.</div>';
+  if (!d.lines.length) return head + '<div class="nothing">Nessuna differenza di contenuto rispetto alla versione precedente.</div>';
+  const note = !d.prev && !v.deleted ? '<div class="nothing">Prima versione registrata: tutto il contenuto è nuovo.</div>' : '';
+  const cls = { '+': 'add', '-': 'del', '@': 'hunk', ' ': '' };
+  const lines = d.lines.map((l) => `<div class="dl ${cls[l.k]}">${l.k === '@' ? esc(l.t) : esc(l.k + l.t)}</div>`).join('');
+  return head + note + `<div class="dlines">${lines}</div>` + (d.truncated ? '<div class="nothing">Differenze troppo lunghe: mostrate solo le prime righe.</div>' : '');
+}
+
+// historyDialog shows the versions of one remote file, the differences of
+// each from the one before, and restores one on the server.
+function historyDialog(site, remote) {
+  let versions = [];
+  let cur = null;
+  const o = dialog(`Cronologia di “${baseName(remote)}”`, `
+    <p class="hist-path">${esc(remote)}</p>
+    <div class="hist"><div class="hist-list" id="hl" tabindex="0"></div><div class="hist-diff" id="hd"></div></div>`, [
+    { label: 'Cronologia della cartella', cls: 'left', fn: () => { siteHistoryDialog(site, parentOf(remote)); return true; } },
+    { label: 'Apri questa versione', fn: async () => {
+      if (!cur) return true;
+      if (cur.deleted) throw new Error('In questa versione il file era stato eliminato: scegline una precedente.');
+      await Go.HistoryOpen(site.id, remote, cur.rev);
+      return true;
+    } },
+    { label: 'Ripristina sul server…', fn: () => { restore(); return true; } },
+    { label: 'Chiudi', cls: 'primary' },
+  ]);
+  o.querySelector('.dialog').classList.add('wide');
+
+  const render = () => {
+    const hl = $('#hl', o);
+    if (!versions.length) {
+      hl.innerHTML = '';
+      $('#hd', o).innerHTML = `<div class="nothing">${esc(histEmpty(site))}</div>`;
+      return;
+    }
+    hl.innerHTML = versions.map((v, i) => `<div class="hv ${v === cur ? 'on' : ''}" data-v="${i}">
+      <div class="hv-t">${esc(fmtDateSec(v.time))}</div>
+      <div class="hv-l">${esc(v.label)}${v.deleted ? '' : ' · ' + fmtSize(v.size)}</div></div>`).join('');
+    hl.querySelector('.hv.on')?.scrollIntoView({ block: 'nearest' });
+  };
+  async function select(v) {
+    if (!v) return;
+    cur = v;
+    render();
+    const hd = $('#hd', o);
+    hd.innerHTML = '<div class="nothing">Caricamento…</div>';
+    try {
+      const d = await Go.HistoryDiff(site.id, remote, v.rev);
+      if (cur === v) { hd.innerHTML = diffHtml(d, v); hd.scrollTop = 0; }
+    } catch (e) { if (cur === v) hd.innerHTML = `<div class="nothing">${esc(errMsg(e))}</div>`; }
+  }
+  async function load() {
+    versions = (await Go.HistoryVersions(site.id, remote)) || [];
+    cur = null;
+    if (versions.length) select(versions[0]); else render();
+  }
+  function restore() {
+    if (!cur) return;
+    if (cur.deleted) throw new Error('In questa versione il file era stato eliminato: scegline una precedente.');
+    if (site.readOnly) throw new Error('Il sito è in sola lettura.');
+    const v = cur;
+    confirmDialog(`Ripristinare la versione del ${fmtDateSec(v.time)}?`, `${remote} sul server verrà sostituito con questa versione. Il contenuto attuale resta nella cronologia.`, 'Ripristina', async () => {
+      await Go.HistoryRestore(site.id, remote, v.rev);
+      toast(`${baseName(remote)} ripristinato sul server`);
+      await load();
+      if (S.site?.id === site.id && parentOf(remote) === S.cwd) refresh();
+    });
+  }
+  $('#hl', o).onclick = (e) => { const el = e.target.closest('[data-v]'); if (el) select(versions[+el.dataset.v]); };
+  $('#hl', o).onkeydown = (e) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const i = versions.indexOf(cur) + (e.key === 'ArrowDown' ? 1 : -1);
+    if (versions[i]) select(versions[i]);
+  };
+  load().catch((e) => { $('#dlgErr', o).textContent = errMsg(e); });
+}
+
+// siteHistoryDialog lists the latest recorded operations of a site, or of
+// one remote folder; a click on a file opens its history.
+async function siteHistoryDialog(site, under = '') {
+  const inFolder = under && under !== '/';
+  const o = dialog(inFolder ? `Cronologia di ${under}` : `Cronologia di ${site.name}`, `
+    <div class="hist-log" id="hlog"><div class="nothing">Caricamento…</div></div>`, [
+    { label: 'Mostra il repository nel Finder', cls: 'left', fn: async () => { await Go.HistoryReveal(site.id); return true; } },
+    { label: 'Chiudi', cls: 'primary' },
+  ]);
+  o.querySelector('.dialog').classList.add('wide');
+  try {
+    const log = (await Go.HistoryLog(site.id, inFolder ? under : '')) || [];
+    const el = $('#hlog', o);
+    if (!log.length) { el.innerHTML = `<div class="nothing">${esc(histEmpty(site))}</div>`; return; }
+    el.innerHTML = log.map((c) => {
+      const files = c.files.slice(0, 12);
+      const more = c.files.length - files.length + (c.more || 0);
+      return `<div class="hc"><div class="hc-h"><span class="hc-t">${esc(fmtDateSec(c.time))}</span><span class="hc-s" title="${esc(c.summary)}">${esc(c.summary)}</span></div>
+        ${files.map((f) => `<div class="hf ${f.action}" data-f="${esc(f.path)}" title="Cronologia di ${esc(f.path)}">${icon(f.action === 'deleted' ? 'trash' : 'file', 'sm')}<span>${esc(f.path)}</span></div>`).join('')}
+        ${more > 0 ? `<div class="hf more">e altri ${more}</div>` : ''}</div>`;
+    }).join('');
+    el.onclick = (e) => { const f = e.target.closest('[data-f]')?.dataset.f; if (f) historyDialog(site, f); };
+  } catch (e) { $('#dlgErr', o).textContent = errMsg(e); }
 }
 
 async function settingsDialog() {
@@ -1159,10 +1296,20 @@ async function settingsDialog() {
       <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_hidden" ${s.showHidden ? 'checked' : ''}> Mostra file nascosti</label>
       <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_atomic" ${s.atomicUploads ? 'checked' : ''}> Caricamento sicuro</label>
       <span></span><div class="hint">Carica in un file temporaneo e lo rinomina solo a fine trasferimento: il sito non vede mai file a metà. I file sostituiti mantengono i loro permessi; sui server FTP che non permettono di leggerli o cambiarli vengono sovrascritti direttamente.</div>
+      <h4>Storico versioni</h4>
+      <span></span><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="s_hist" ${s.history ? 'checked' : ''}> Registra lo storico delle versioni</label>
+      <span></span><div class="hint">Ogni file scaricato, caricato, sincronizzato o salvato in modifica viene registrato in un repository git per sito, fuori dalla cartella locale. Da “Cronologia…” vedi le differenze e ripristini una versione. Si può spegnere anche per un solo sito.</div>
+      <label>Dimensione max</label><div class="row2"><input type="number" id="s_histMax" value="${s.historyMaxMB ?? 5}" min="0" style="width:80px"><span class="hint" style="align-self:center">MB per file (0 = nessun limite)</span></div>
+      <label>Escludi</label><textarea id="s_histEx" rows="2" spellcheck="false">${esc((s.historyExclude || []).join(', '))}</textarea>
+      <span></span><div class="hint">Tipi di file da non registrare, separati da virgole (es. *.jpg, *.zip).</div>
     </div>`, [
     { label: 'Annulla' },
     { label: 'Salva', cls: 'primary', fn: async (o) => {
-      const n = { editorApp: $('#s_editor', o).value.trim(), downloadDir: $('#s_dl', o).value.trim(), workers: parseInt($('#s_workers', o).value), showHidden: $('#s_hidden', o).checked, atomicUploads: $('#s_atomic', o).checked };
+      const n = {
+        ...s, editorApp: $('#s_editor', o).value.trim(), downloadDir: $('#s_dl', o).value.trim(), workers: parseInt($('#s_workers', o).value), showHidden: $('#s_hidden', o).checked, atomicUploads: $('#s_atomic', o).checked,
+        history: $('#s_hist', o).checked, historyMaxMB: Math.max(0, parseInt($('#s_histMax', o).value) || 0),
+        historyExclude: $('#s_histEx', o).value.split(/[,\n]/).map((x) => x.trim()).filter(Boolean),
+      };
       await Go.SaveSettings(n);
       S.settings = n;
       renderFiles();

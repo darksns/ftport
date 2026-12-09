@@ -1,5 +1,19 @@
 export namespace core {
 	
+	export class DiffLine {
+	    k: string;
+	    t: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new DiffLine(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.k = source["k"];
+	        this.t = source["t"];
+	    }
+	}
 	export class EditSession {
 	    id: string;
 	    siteId: string;
@@ -95,6 +109,108 @@ export namespace core {
 		    return a;
 		}
 	}
+	export class HistoryFile {
+	    path: string;
+	    action: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HistoryFile(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.action = source["action"];
+	    }
+	}
+	export class HistoryCommit {
+	    rev: string;
+	    // Go type: time
+	    time: any;
+	    event: string;
+	    label: string;
+	    summary: string;
+	    files: HistoryFile[];
+	    more?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new HistoryCommit(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.rev = source["rev"];
+	        this.time = this.convertValues(source["time"], null);
+	        this.event = source["event"];
+	        this.label = source["label"];
+	        this.summary = source["summary"];
+	        this.files = this.convertValues(source["files"], HistoryFile);
+	        this.more = source["more"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class HistoryDiffResult {
+	    path: string;
+	    rev: string;
+	    prev?: string;
+	    binary?: boolean;
+	    added: number;
+	    removed: number;
+	    lines: DiffLine[];
+	    truncated?: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new HistoryDiffResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.rev = source["rev"];
+	        this.prev = source["prev"];
+	        this.binary = source["binary"];
+	        this.added = source["added"];
+	        this.removed = source["removed"];
+	        this.lines = this.convertValues(source["lines"], DiffLine);
+	        this.truncated = source["truncated"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
 	export class ImportResult {
 	    source: string;
 	    added: number;
@@ -211,6 +327,9 @@ export namespace core {
 	    downloadDir: string;
 	    showHidden: boolean;
 	    atomicUploads: boolean;
+	    history: boolean;
+	    historyMaxMB: number;
+	    historyExclude: string[];
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -223,6 +342,9 @@ export namespace core {
 	        this.downloadDir = source["downloadDir"];
 	        this.showHidden = source["showHidden"];
 	        this.atomicUploads = source["atomicUploads"];
+	        this.history = source["history"];
+	        this.historyMaxMB = source["historyMaxMB"];
+	        this.historyExclude = source["historyExclude"];
 	    }
 	}
 	export class Site {
@@ -246,6 +368,7 @@ export namespace core {
 	    trustedHostKey?: string;
 	    importedFrom?: string;
 	    backupAsked?: boolean;
+	    noHistory?: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Site(source);
@@ -273,6 +396,7 @@ export namespace core {
 	        this.trustedHostKey = source["trustedHostKey"];
 	        this.importedFrom = source["importedFrom"];
 	        this.backupAsked = source["backupAsked"];
+	        this.noHistory = source["noHistory"];
 	    }
 	}
 	export class SyncSummary {
@@ -293,6 +417,51 @@ export namespace core {
 	        this.deletes = source["deletes"];
 	        this.mkdirs = source["mkdirs"];
 	        this.items = this.convertValues(source["items"], Item);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class Version {
+	    rev: string;
+	    // Go type: time
+	    time: any;
+	    event: string;
+	    label: string;
+	    summary: string;
+	    path: string;
+	    size: number;
+	    deleted?: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new Version(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.rev = source["rev"];
+	        this.time = this.convertValues(source["time"], null);
+	        this.event = source["event"];
+	        this.label = source["label"];
+	        this.summary = source["summary"];
+	        this.path = source["path"];
+	        this.size = source["size"];
+	        this.deleted = source["deleted"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -339,6 +508,7 @@ export namespace main {
 	    trustedHostKey?: string;
 	    importedFrom?: string;
 	    backupAsked?: boolean;
+	    noHistory?: boolean;
 	    path: string;
 	    hasPassword: boolean;
 	
@@ -368,6 +538,7 @@ export namespace main {
 	        this.trustedHostKey = source["trustedHostKey"];
 	        this.importedFrom = source["importedFrom"];
 	        this.backupAsked = source["backupAsked"];
+	        this.noHistory = source["noHistory"];
 	        this.path = source["path"];
 	        this.hasPassword = source["hasPassword"];
 	    }

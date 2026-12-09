@@ -82,6 +82,30 @@ export function GetStore() {
   return window['go']['main']['App']['GetStore']();
 }
 
+export function HistoryDiff(arg1, arg2, arg3) {
+  return window['go']['main']['App']['HistoryDiff'](arg1, arg2, arg3);
+}
+
+export function HistoryLog(arg1, arg2) {
+  return window['go']['main']['App']['HistoryLog'](arg1, arg2);
+}
+
+export function HistoryOpen(arg1, arg2, arg3) {
+  return window['go']['main']['App']['HistoryOpen'](arg1, arg2, arg3);
+}
+
+export function HistoryRestore(arg1, arg2, arg3) {
+  return window['go']['main']['App']['HistoryRestore'](arg1, arg2, arg3);
+}
+
+export function HistoryReveal(arg1) {
+  return window['go']['main']['App']['HistoryReveal'](arg1);
+}
+
+export function HistoryVersions(arg1, arg2) {
+  return window['go']['main']['App']['HistoryVersions'](arg1, arg2);
+}
+
 export function Import(arg1, arg2) {
   return window['go']['main']['App']['Import'](arg1, arg2);
 }

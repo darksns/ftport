@@ -68,6 +68,7 @@ func (a *App) startup(ctx context.Context) {
 	a.queue = core.NewQueue(set.Workers)
 	a.queue.Password = a.sessionPassword
 	a.queue.OnChange = func(j core.Job) { runtime.EventsEmit(ctx, "job", j) }
+	core.OnHistoryError = func(err error) { runtime.EventsEmit(ctx, "historyError", err.Error()) }
 	ed, err := core.NewEditor()
 	if err == nil {
 		ed.Password = a.sessionPassword
@@ -446,7 +447,11 @@ func (a *App) Rename(id, from, to string) error {
 		if taken {
 			return fmt.Errorf("esiste già un elemento chiamato “%s”", path.Base(to))
 		}
-		return c.Rename(from, to)
+		if err := c.Rename(from, to); err != nil {
+			return err
+		}
+		core.RecordRename(c, from, to)
+		return nil
 	})
 }
 
@@ -674,12 +679,68 @@ func (a *App) CloseEdit(id string) string {
 	return a.editor.Close(id)
 }
 
+// ---------- history ----------
+
+// HistoryVersions lists the recorded versions of a remote file, newest first.
+func (a *App) HistoryVersions(id, remote string) ([]core.Version, error) {
+	return core.HistoryVersions(id, remote, 500)
+}
+
+// HistoryLog lists the latest recorded operations of a site, optionally only
+// those under a remote folder.
+func (a *App) HistoryLog(id, under string) ([]core.HistoryCommit, error) {
+	return core.HistoryLog(id, under, 300)
+}
+
+// HistoryDiff compares a version of a file with the one before it.
+func (a *App) HistoryDiff(id, remote, rev string) (*core.HistoryDiffResult, error) {
+	return core.HistoryDiff(id, remote, rev)
+}
+
+// HistoryOpen opens a read-only copy of a version in the editor.
+func (a *App) HistoryOpen(id, remote, rev string) error {
+	p, err := core.HistorySnapshot(id, remote, rev)
+	if err != nil {
+		return err
+	}
+	return core.OpenFile(core.LoadSettings().EditorApp, p)
+}
+
+// HistoryRestore uploads a version of a file back to the server.
+func (a *App) HistoryRestore(id, remote, rev string) error {
+	return a.withClient(id, func(s *core.Site, c core.Client) error {
+		return core.HistoryRestore(c, s, remote, rev)
+	})
+}
+
+// HistoryReveal shows the site's history repository in the Finder.
+func (a *App) HistoryReveal(id string) error {
+	dir, err := core.HistoryDir(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return errors.New("nessuna versione registrata per questo sito")
+	}
+	return exec.Command("open", "-R", dir).Run()
+}
+
 // ---------- settings ----------
 
 func (a *App) GetSettings() core.Settings { return core.LoadSettings() }
 
 func (a *App) SaveSettings(s core.Settings) error {
 	s.DownloadDir = core.ExpandHome(strings.TrimSpace(s.DownloadDir))
+	ex := []string{}
+	for _, p := range s.HistoryExclude {
+		if p = strings.TrimSpace(p); p != "" {
+			ex = append(ex, p)
+		}
+	}
+	s.HistoryExclude = ex
+	if s.HistoryMaxMB < 0 {
+		s.HistoryMaxMB = 0
+	}
 	if err := core.SaveSettings(s); err != nil {
 		return err
 	}

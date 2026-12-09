@@ -277,6 +277,10 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 				err = fmt.Errorf("dopo l'anteprima sono cambiati i file da eliminare (%d non previsti, es. %s): rifai l'anteprima", len(bad), rel)
 			}
 			if err == nil {
+				opts.History = HistSyncUp
+				if j.Direction == "sync-down" {
+					opts.History = HistSyncDown
+				}
 				err = Run(ctx, c, items, opts, prog)
 			}
 		default:

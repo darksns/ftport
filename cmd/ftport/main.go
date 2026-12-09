@@ -32,7 +32,7 @@ Sites (a <site> is its id, "Folder/Name", or a unique name):
                   [--auth password|key|agent|anonymous|ask] [--key-file ~/.ssh/id] [--password-stdin]
   ftport sites set <site> key=value...   (name folder host port user protocol auth keyFile
                                           remotePath localPath notes readOnly noDelete
-                                          insecureTLS disableEPSV)
+                                          insecureTLS disableEPSV history)
   ftport sites set-password <site>       (reads the password from stdin)
   ftport sites rm <site>
   ftport folders list | add <F> | mv <F> <G> | rm <F>
@@ -58,6 +58,15 @@ Files (relative paths are resolved against the site's remote path or home):
   ftport mv    <site> <from> <to> [--force]   (fails if <to> exists, unless --force)
   ftport rm    <site> <path> [--recursive]   (a symlink is removed, never followed)
   ftport chmod <site> <mode> <path>      (e.g. 644; FTP needs SITE CHMOD on the server)
+
+History (every file downloaded, uploaded, synced, edited, written, deleted or
+renamed is recorded in a git repository per site; a <rev> is a commit hash,
+also abbreviated, or HEAD, HEAD~1…):
+  ftport history log      <site> [path] [--limit N]   (latest operations, optionally under a folder)
+  ftport history versions <site> <path> [--limit N]   (versions of one file, newest first)
+  ftport history show     <site> <path> [--rev R]     (raw bytes of a version to stdout; default latest)
+  ftport history diff     <site> <path> [--rev R]     (a version against the one before it)
+  ftport history restore  <site> <path> --rev R       (uploads that version to the server)
 
 Unknown options are an error.
 `
@@ -296,6 +305,8 @@ func setField1(s *core.Site, k, v string, b func() bool) error {
 		s.InsecureTLS = b()
 	case "disableepsv":
 		s.DisableEPSV = b()
+	case "history":
+		s.NoHistory = !b()
 	default:
 		return fmt.Errorf("unknown field %q", k)
 	}
@@ -318,6 +329,8 @@ func cliMayChange(before, after core.Site, hasPassword bool) error {
 		return fmt.Errorf("host %s while a password is saved (it would be sent to the new host)", app)
 	case before.Protocol != core.ProtoFTP && after.Protocol == core.ProtoFTP:
 		return errors.New("switching to plain FTP (unencrypted) can only be done in the FTPort app")
+	case !before.NoHistory && after.NoHistory:
+		return fmt.Errorf("turning the history off %s", app)
 	}
 	return nil
 }
@@ -343,8 +356,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	core.OnHistoryError = func(err error) { fmt.Fprintln(os.Stderr, "warning:", err) }
 
 	switch cmd {
+	case "history":
+		history(a)
 	case "sites":
 		sites(a)
 	case "folders":
@@ -477,9 +493,17 @@ func main() {
 		if e, err := core.Lstat(c, p); err == nil { // a symlink is written through, not replaced
 			existing = &e
 		}
-		if err := core.StoreFile(c, p, os.Stdin, opts(a).Atomic, existing); err != nil {
+		hist := core.NewHistoryBatch(s, core.HistWrite, "")
+		var in io.Reader = os.Stdin
+		cp := hist.Capture(p, 0)
+		if cp != nil {
+			in = io.TeeReader(os.Stdin, cp)
+		}
+		if err := core.StoreFile(c, p, in, opts(a).Atomic, existing); err != nil {
 			fail(err)
 		}
+		hist.PutCaptured(p, cp)
+		hist.Commit()
 		out(map[string]interface{}{"path": p})
 	case "get":
 		only(a, "if-changed", "skip-existing", "no-atomic")
@@ -559,7 +583,12 @@ func main() {
 			out(map[string]interface{}{"dryRun": true, "local": local, "remote": remote, "direction": dir, "plan": sum})
 			return
 		}
-		if err := core.Run(ctx, c, items, opts(a), nil); err != nil {
+		o := opts(a)
+		o.History = core.HistSyncUp
+		if dir == "down" {
+			o.History = core.HistSyncDown
+		}
+		if err := core.Run(ctx, c, items, o, nil); err != nil {
 			fail(err)
 		}
 		sum.Items = nil
@@ -598,6 +627,7 @@ func main() {
 		if err := c.Rename(from, to); err != nil {
 			fail(err)
 		}
+		core.RecordRename(c, from, to)
 		out(map[string]interface{}{"from": from, "to": to})
 	case "rm":
 		only(a, "recursive", "r")
@@ -809,4 +839,92 @@ func folders(a args) {
 	}
 	st, _ := core.LoadStore()
 	out(map[string]interface{}{"folders": st.Folders})
+}
+
+// remotePath resolves p like the file commands do, connecting only when p is
+// relative and the site has no remote path (the home folder is needed).
+func remotePath(s *core.Site, ref, p string) string {
+	switch {
+	case strings.HasPrefix(p, "/"):
+		return path.Clean(p)
+	case s.RemotePath != "":
+		return path.Clean(path.Join(s.RemotePath, p))
+	}
+	_, c := connect(ref)
+	defer c.Close()
+	return core.ResolvePath(c, s, p)
+}
+
+func history(a args) {
+	need(a, 2, "history log|versions|show|diff|restore <site> …")
+	sub, ref := a.pos[0], a.pos[1]
+	limit := 0
+	if v, ok := a.flags["limit"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			fail(fmt.Errorf("--limit takes a number"))
+		}
+		limit = n
+	}
+	switch sub {
+	case "log":
+		only(a, "limit")
+		s := findSite(ref)
+		under := ""
+		if len(a.pos) > 2 {
+			under = remotePath(s, ref, a.pos[2])
+		}
+		if limit == 0 {
+			limit = 50
+		}
+		log, err := core.HistoryLog(s.ID, under, limit)
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"site": s.FullPath(), "historyOn": core.HistoryOn(s), "commits": log})
+	case "versions":
+		only(a, "limit")
+		need(a, 3, "history versions <site> <path>")
+		s := findSite(ref)
+		p := remotePath(s, ref, a.pos[2])
+		vs, err := core.HistoryVersions(s.ID, p, limit)
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"site": s.FullPath(), "path": p, "historyOn": core.HistoryOn(s), "versions": vs})
+	case "show":
+		only(a, "rev")
+		need(a, 3, "history show <site> <path> [--rev R]")
+		s := findSite(ref)
+		data, err := core.HistoryContent(s.ID, a.flags["rev"], remotePath(s, ref, a.pos[2]))
+		if err != nil {
+			fail(err)
+		}
+		os.Stdout.Write(data)
+	case "diff":
+		only(a, "rev")
+		need(a, 3, "history diff <site> <path> [--rev R]")
+		s := findSite(ref)
+		d, err := core.HistoryDiff(s.ID, remotePath(s, ref, a.pos[2]), a.flags["rev"])
+		if err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"path": d.Path, "rev": d.Rev, "prev": d.Prev, "binary": d.Binary, "added": d.Added, "removed": d.Removed, "truncated": d.Truncated, "diff": d.Text()})
+	case "restore":
+		only(a, "rev")
+		need(a, 3, "history restore <site> <path> --rev R")
+		rev := a.flags["rev"]
+		if rev == "" {
+			fail(fmt.Errorf("--rev is required: pick one from `ftport history versions`"))
+		}
+		s, c := connect(ref)
+		defer c.Close()
+		p := core.ResolvePath(c, s, a.pos[2])
+		if err := core.HistoryRestore(c, s, p, rev); err != nil {
+			fail(err)
+		}
+		out(map[string]interface{}{"restored": p, "rev": rev})
+	default:
+		fail(fmt.Errorf("unknown history command %q (log, versions, show, diff, restore)", sub))
+	}
 }

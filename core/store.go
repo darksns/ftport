@@ -56,6 +56,7 @@ type Site struct {
 	TrustedHostKey string   `json:"trustedHostKey,omitempty"` // SFTP host key accepted by the user: "type SHA256:…"
 	ImportedFrom   string   `json:"importedFrom,omitempty"`
 	BackupAsked    bool     `json:"backupAsked,omitempty"` // the first-connect backup folder prompt was shown
+	NoHistory      bool     `json:"noHistory,omitempty"`   // versions of its files are not recorded (history.go)
 }
 
 // FullPath is "Folder/Name", the human handle of a site.
@@ -255,6 +256,7 @@ func (st *Store) Delete(id string) bool {
 			st.Sites = append(st.Sites[:i], st.Sites[i+1:]...)
 			DeletePassword(id)
 			DeletePassword(id + ".passphrase")
+			TrashHistory(id)
 			return true
 		}
 	}

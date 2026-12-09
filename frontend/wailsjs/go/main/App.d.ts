@@ -43,6 +43,18 @@ export function GetSite(arg1:string):Promise<main.SiteView>;
 
 export function GetStore():Promise<main.StoreView>;
 
+export function HistoryDiff(arg1:string,arg2:string,arg3:string):Promise<core.HistoryDiffResult>;
+
+export function HistoryLog(arg1:string,arg2:string):Promise<Array<core.HistoryCommit>>;
+
+export function HistoryOpen(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function HistoryRestore(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function HistoryReveal(arg1:string):Promise<void>;
+
+export function HistoryVersions(arg1:string,arg2:string):Promise<Array<core.Version>>;
+
 export function Import(arg1:string,arg2:boolean):Promise<core.ImportResult>;
 
 export function Jobs():Promise<Array<core.Job>>;

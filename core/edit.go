@@ -320,6 +320,7 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	serverHash := sha256.Sum256(buf.Bytes())
 
 	write, stale := true, false
+	var replaced []byte // local copy the server's replaces
 	if cur, err := os.ReadFile(local); err == nil {
 		lh := sha256.Sum256(cur)
 		e.mu.Lock()
@@ -331,6 +332,7 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 		case lh == serverHash, mode == EditLocal, stale:
 			write = false
 		case mode == EditServer, synced:
+			replaced = cur
 		default:
 			d := LocalDiff{Local: local, Remote: remote, LocalSize: int64(len(cur)), RemoteSize: int64(buf.Len())}
 			if fi, err := os.Stat(local); err == nil {
@@ -390,6 +392,12 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 			return undo(err)
 		}
 	}
+	if !stale { // a stale download is older than what this session uploaded
+		if replaced != nil && !bytes.Equal(replaced, buf.Bytes()) {
+			RecordFile(site, HistLocal, remote, replaced)
+		}
+		RecordFile(site, HistOpen, remote, buf.Bytes())
+	}
 	if err := e.launch(local); err != nil {
 		return undo(err)
 	}
@@ -407,6 +415,12 @@ func (e *Editor) launch(local string) error {
 	if e.App != nil {
 		app = e.App()
 	}
+	return OpenFile(app, local)
+}
+
+// OpenFile opens a local file in app, or in the default app for its type;
+// files macOS would run open as text.
+func OpenFile(app, local string) error {
 	if out, err := exec.Command("open", openArgs(app, local)...).CombinedOutput(); err != nil {
 		// no default app for this extension: fall back to the text editor
 		if out2, err2 := exec.Command("open", "-t", local).CombinedOutput(); err2 != nil {
@@ -579,8 +593,10 @@ func (e *Editor) uploadOnce(key string) {
 	e.mu.Unlock()
 	e.emit(snap)
 
+	var site *Site
 	err = func() error {
-		site, err := e.site(siteID)
+		var err error
+		site, err = e.site(siteID)
 		if err != nil {
 			return err
 		}
@@ -602,6 +618,9 @@ func (e *Editor) uploadOnce(key string) {
 		})
 	}()
 
+	if err == nil {
+		RecordFile(site, HistEdit, remote, data)
+	}
 	e.mu.Lock()
 	if s = e.sessions[key]; s == nil {
 		e.mu.Unlock()

@@ -340,7 +340,7 @@ func keepLocalChoices(ex Site, s *Site) {
 		s.Auth = ex.Auth
 	}
 	s.ReadOnly, s.NoDelete, s.InsecureTLS, s.DisableEPSV = ex.ReadOnly, ex.NoDelete, ex.InsecureTLS, ex.DisableEPSV
-	s.TrustedCert, s.TrustedHostKey, s.BackupAsked = ex.TrustedCert, ex.TrustedHostKey, ex.BackupAsked
+	s.TrustedCert, s.TrustedHostKey, s.BackupAsked, s.NoHistory = ex.TrustedCert, ex.TrustedHostKey, ex.BackupAsked, ex.NoHistory
 	s.Name, s.Folder = ex.Name, ex.Folder
 	if ex.LocalPath != "" {
 		s.LocalPath = ex.LocalPath

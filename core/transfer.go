@@ -28,6 +28,23 @@ type Opts struct {
 	Policy  Policy
 	Atomic  bool     // upload to a temp name, then rename over the target
 	Exclude []string // name patterns skipped while walking folders
+	History string   // event under which Run records the files (HistSyncUp…); "" = upload or download
+}
+
+// historyEvent is the event of the files Run copies.
+func (o Opts) historyEvent(items []Item) string {
+	if o.History != "" {
+		return o.History
+	}
+	for _, it := range items {
+		switch it.Action {
+		case "upload":
+			return HistUpload
+		case "download":
+			return HistDownload
+		}
+	}
+	return HistDelete
 }
 
 func (o Opts) policy() Policy {
@@ -303,8 +320,16 @@ type Item struct {
 	renameFrom string
 }
 
-// Run executes items in order.
+// Run executes items in order. What it uploads, downloads and deletes on
+// the server is recorded in the site's history as one commit; local copies
+// of the site's files that downloads replace, as one commit before it.
 func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) error {
+	hist := historyBatchFor(c, opts.historyEvent(items))
+	replaced := historyBatchFor(c, HistLocal)
+	defer func() {
+		replaced.Commit()
+		hist.Commit()
+	}()
 	var total int64
 	nfiles := 0
 	for _, it := range items {
@@ -355,10 +380,18 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 			if st, serr := in.Stat(); serr == nil {
 				size = st.Size()
 			}
-			err = StoreFile(c, it.Remote, countingReader{in, counter{ctx, &done, tick}, size}, opts.Atomic, it.exists)
+			cp := hist.Capture(it.Remote, size)
+			var r io.Reader = in
+			if cp != nil {
+				r = io.TeeReader(in, cp) // the bytes sent, not the file as it is later
+			}
+			err = StoreFile(c, it.Remote, countingReader{r, counter{ctx, &done, tick}, size}, opts.Atomic, it.exists)
 			in.Close()
-			if err == nil && !it.Mod.IsZero() {
-				c.SetModTime(it.Remote, it.Mod) // best effort: keeps "changed" comparisons exact
+			if err == nil {
+				hist.PutCaptured(it.Remote, cp)
+				if !it.Mod.IsZero() {
+					c.SetModTime(it.Remote, it.Mod) // best effort: keeps "changed" comparisons exact
+				}
 			}
 			fileIdx++
 		case "download":
@@ -377,7 +410,12 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 			if err != nil {
 				break
 			}
-			err = c.Retrieve(it.Remote, countingWriter{out, counter{ctx, &done, tick}})
+			cp := hist.Capture(it.Remote, it.Size)
+			var w io.Writer = out
+			if cp != nil {
+				w = io.MultiWriter(out, cp)
+			}
+			err = c.Retrieve(it.Remote, countingWriter{w, counter{ctx, &done, tick}})
 			if cerr := out.Close(); err == nil {
 				err = cerr
 			}
@@ -385,12 +423,20 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 				os.Remove(tmp)
 				break
 			}
-			if err = os.Rename(tmp, it.Local); err == nil && !it.Mod.IsZero() {
-				os.Chtimes(it.Local, it.Mod, it.Mod)
+			if cp != nil && !cp.over {
+				replaced.keepReplaced(it.Remote, it.Local, cp.buf.Bytes())
+			}
+			if err = os.Rename(tmp, it.Local); err == nil {
+				hist.PutCaptured(it.Remote, cp)
+				if !it.Mod.IsZero() {
+					os.Chtimes(it.Local, it.Mod, it.Mod)
+				}
 			}
 			fileIdx++
 		case "delete-remote":
-			err = RemoveAll(c, it.Remote)
+			if err = removeAll(c, it.Remote); err == nil {
+				hist.Delete(it.Remote)
+			}
 		case "delete-local":
 			err = trashLocal(it.Local) // recoverable from the Trash
 		}
