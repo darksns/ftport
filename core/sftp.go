@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -24,7 +25,13 @@ type sftpClient struct {
 	ssh  *ssh.Client
 	c    *sftp.Client
 	home string
+	// inexact is set when the server refused to set a modification time:
+	// uploaded files then carry the upload time, and comparing times for
+	// equality would upload them again at every sync
+	inexact atomic.Bool
 }
+
+func (c *sftpClient) ExactTimes() bool { return !c.inexact.Load() }
 
 // knownHostsFile is where earlier versions recorded hosts on first use. It
 // is still read, but new keys are accepted per site (Site.TrustedHostKey).
@@ -176,6 +183,9 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 		port = 22
 	}
 	var auths []ssh.AuthMethod
+	// keyErr is a key that needs a passphrase we do not have (or that is
+	// wrong): the agent may still hold the key, else the app asks for it
+	var keyErr error
 	if s.KeyFile != "" {
 		kf := ExpandHome(s.KeyFile)
 		data, err := os.ReadFile(kf)
@@ -187,14 +197,21 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 		if errors.As(err, &pm) {
 			pp, _ := GetPassword(s.ID + ".passphrase")
 			if pp == "" {
-				pp = pass
+				pp = pass // the site's password field is the key's passphrase
 			}
-			signer, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(pp))
+			if pp == "" {
+				keyErr = fmt.Errorf("%w: la chiave %s è protetta da una passphrase", ErrNeedsSecret, filepath.Base(kf))
+			} else if signer, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(pp)); err != nil {
+				keyErr = fmt.Errorf("%w: passphrase della chiave %s non valida", ErrNeedsSecret, filepath.Base(kf))
+			}
+			err = nil
 		}
 		if err != nil {
 			return nil, fmt.Errorf("parsing key file: %w", err)
 		}
-		auths = append(auths, ssh.PublicKeys(signer))
+		if keyErr == nil {
+			auths = append(auths, ssh.PublicKeys(signer))
+		}
 	}
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" && (s.Auth == AuthAgent || s.Auth == AuthKey) {
 		if conn, err := net.Dial("unix", sock); err == nil {
@@ -202,8 +219,13 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 			auths = append(auths, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
 		}
 	}
+	if keyErr != nil && len(auths) == 0 {
+		return nil, keyErr
+	}
 	otherPrompt := false
-	if pass != "" {
+	// with a key file the password is its passphrase: it is never sent to
+	// the server as a login password
+	if pass != "" && (s.Auth != AuthKey || s.KeyFile == "") {
 		auths = append(auths, ssh.Password(pass), ssh.KeyboardInteractive(passwordAnswers(pass, &otherPrompt)))
 	}
 	addr := net.JoinHostPort(s.Host, strconv.Itoa(port))
@@ -229,6 +251,13 @@ func dialSFTP(s *Site, pass string) (Client, error) {
 		if otherPrompt {
 			return nil, errors.New("il server chiede un codice di verifica (autenticazione a due fattori) oltre alla password: FTPort non lo supporta, usa una chiave SSH")
 		}
+		if keyErr != nil && strings.Contains(err.Error(), "unable to authenticate") {
+			return nil, keyErr // the agent did not have the key either
+		}
+		if s.Auth == AuthKey && s.KeyFile != "" && strings.Contains(err.Error(), "ssh: unable to authenticate") {
+			// the key was refused: asking for a password would not help
+			return nil, errors.New(strings.Replace(err.Error(), "ssh: unable to authenticate", "il server ha rifiutato la chiave SSH", 1))
+		}
 		return nil, err
 	}
 	c, err := sftp.NewClient(sc, sftp.UseConcurrentWrites(true))
@@ -251,8 +280,27 @@ func fiToEntry(dir string, fi os.FileInfo) Entry {
 		IsLink:  fi.Mode()&os.ModeSymlink != 0,
 		Size:    fi.Size(),
 		ModTime: fi.ModTime(),
-		Mode:    fi.Mode().Perm().String(),
+		Mode:    lsMode(fi.Mode()),
 	}
+}
+
+// lsMode writes a mode as ls does ("-rwxr-sr-x"), special bits included:
+// parseMode reads them back when a replaced file's permissions are copied.
+func lsMode(m os.FileMode) string {
+	b := []byte(m.Perm().String())
+	set := func(i int, on bool) {
+		if on {
+			if b[i] == 'x' {
+				b[i] = "sst"[i/3-1]
+			} else {
+				b[i] = "SST"[i/3-1]
+			}
+		}
+	}
+	set(3, m&os.ModeSetuid != 0)
+	set(6, m&os.ModeSetgid != 0)
+	set(9, m&os.ModeSticky != 0)
+	return string(b)
 }
 
 func (c *sftpClient) Home() string { return c.home }
@@ -352,7 +400,13 @@ func (c *sftpClient) Replace(tmp, target string) error {
 	return replaceAside(c.c.Rename, c.c.Remove, isDir, tmp, target, err)
 }
 
-func (c *sftpClient) SetModTime(p string, t time.Time) error { return c.c.Chtimes(p, t, t) }
+func (c *sftpClient) SetModTime(p string, t time.Time) error {
+	err := c.c.Chtimes(p, t, t)
+	if err != nil {
+		c.inexact.Store(true)
+	}
+	return err
+}
 
 func (c *sftpClient) Chmod(p string, m uint32) error { return c.c.Chmod(p, os.FileMode(m)) }
 func (c *sftpClient) Close() error {

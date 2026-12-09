@@ -59,10 +59,12 @@ func Connect(s *Site, override string) (Client, error) {
 		// not used
 		return nil, ErrNeedsSecret
 	}
-	if pass == "" && s.Auth != AuthKey && s.Auth != AuthAgent {
+	if pass == "" {
 		var err error
 		pass, err = GetPassword(s.ID)
-		if err != nil && s.Auth != AuthAnonymous {
+		// key and agent sites may have one saved too (the key's passphrase,
+		// a password to fall back on), but do not need it
+		if err != nil && s.Auth != AuthAnonymous && s.Auth != AuthKey && s.Auth != AuthAgent {
 			return nil, ErrNeedsSecret
 		}
 	}
@@ -280,7 +282,25 @@ func Lstat(c Client, p string) (Entry, error) {
 			return it, nil
 		}
 	}
-	return Entry{}, fmt.Errorf("%s: %w", p, ErrNotFound)
+	// not listed: a hidden file on a server whose LIST leaves them out.
+	// Only the server saying it is not there makes it missing, or an
+	// existing file would be replaced as new (losing its permissions).
+	return c.Stat(p)
+}
+
+// Existing is what a file written to p replaces: its Lstat entry (a symlink
+// is written through, not replaced), nil if nothing is there. Any other
+// error stops the write: taken as "new", an existing file would be replaced
+// by a copy with the server's default permissions.
+func Existing(c Client, p string) (*Entry, error) {
+	e, err := Lstat(c, p)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
 }
 
 // RemoveAll deletes a file or a directory tree. A symlink is removed itself

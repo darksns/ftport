@@ -130,6 +130,29 @@ type dirCache struct {
 
 func newDirCache(c Client) *dirCache { return &dirCache{c: c, m: map[string]map[string]Entry{}} }
 
+// caseTwin finds in a listing the entry that is p under another case
+// ("Logo.png" for "logo.png"), when the server confirms with Stat that it
+// does not tell them apart (IIS, SFTP on a case-insensitive disk). Elsewhere
+// they are two files and there is none.
+func caseTwin(c Client, p string, list map[string]Entry) (Entry, bool) {
+	k := foldName(path.Base(p))
+	var twin Entry
+	n := 0
+	for name, e := range list {
+		if foldName(name) == k {
+			twin = e
+			n++
+		}
+	}
+	if n != 1 {
+		return Entry{}, false
+	}
+	if _, err := c.Stat(p); err != nil {
+		return Entry{}, false
+	}
+	return twin, true
+}
+
 // lookup finds p in the listing of its folder. A folder that cannot be
 // listed is an error, not an empty folder: taken as empty, every file in it
 // would look new and be replaced even with "skip existing", losing its
@@ -149,6 +172,12 @@ func (d *dirCache) lookup(p string) (Entry, bool, error) {
 		d.m[dir] = items
 	}
 	e, ok := items[path.Base(p)]
+	if !ok {
+		// on a server that ignores case, "Logo.PNG" is the existing
+		// "logo.png": taken as new, it would be overwritten even with
+		// "skip existing"
+		e, ok = caseTwin(d.c, p, items)
+	}
 	return e, ok, nil
 }
 
@@ -226,8 +255,15 @@ func keepableMode(c Client, p string, existing *Entry) (uint32, bool) {
 	if existing.IsLink {
 		return 0, false // replacing would turn the link into a plain file
 	}
-	if existing.Mode != "" {
-		return parseMode(existing.Mode) // SFTP: listed, and chmod works
+	if existing.Mode != "" { // SFTP: listed
+		m, ok := parseMode(existing.Mode)
+		// setting the file's own mode again tells whether chmod works: some
+		// servers refuse it (SETSTAT denied), and the upload of the
+		// temporary copy would then fail instead of overwriting in place
+		if !ok || unwrap(c).Chmod(p, m) != nil {
+			return 0, false
+		}
+		return m, true
 	}
 	mk, ok := unwrap(c).(modeKeeper)
 	if !ok {
@@ -431,6 +467,8 @@ func Run(ctx context.Context, c Client, items []Item, opts Opts, prog Progress) 
 				if !it.Mod.IsZero() {
 					os.Chtimes(it.Local, it.Mod, it.Mod)
 				}
+			} else {
+				os.Remove(tmp) // a folder in the way: no hidden copy left behind
 			}
 			fileIdx++
 		case "delete-remote":
@@ -480,6 +518,11 @@ func planUploadTo(c Client, local, remote string, opts Opts) ([]Item, error) {
 		}
 		if ok && ex.IsDir {
 			return fmt.Errorf("%s: %w", rp, ErrIsDir)
+		}
+		if ok && ex.IsLink { // compare the file it points to, not the link's length
+			if st, err := c.Stat(rp); err == nil {
+				ex.Size, ex.ModTime = st.Size, st.ModTime
+			}
 		}
 		do, why := needsTransfer(opts.policy(), fi.Size(), fi.ModTime(), ok, ex.Size, ex.ModTime, exact)
 		if !do {
@@ -561,15 +604,26 @@ func PlanDownload(c Client, remote, local string, opts Opts) ([]Item, error) {
 		return items, nil
 	}
 	items = append(items, Item{Action: "mkdir-local", Local: local, Rel: e.Name})
+	// on a Mac volume that ignores case, README.txt and readme.txt from the
+	// server would be written into one file, the second over the first
+	ci := caseInsensitive(existingAncestor(local))
 	var walk func(r, l, rel string) error
 	walk = func(r, l, rel string) error {
 		list, err := c.List(r)
 		if err != nil {
 			return err
 		}
+		seen := map[string]string{}
 		for _, it := range list {
 			if excluded(it.Name, opts.Exclude) {
 				continue
+			}
+			if ci {
+				k := foldName(it.Name)
+				if other, ok := seen[k]; ok {
+					return fmt.Errorf("%s e %s sul server diventerebbero lo stesso file su questo Mac, che non distingue maiuscole e minuscole", path.Join(r, other), it.Path)
+				}
+				seen[k] = it.Name
 			}
 			lp := filepath.Join(l, it.Name)
 			rr := path.Join(rel, it.Name)
@@ -582,6 +636,11 @@ func PlanDownload(c Client, remote, local string, opts Opts) ([]Item, error) {
 					return err
 				}
 			} else {
+				if it.IsLink { // compare the file it points to, not the link's length
+					if st, err := c.Stat(it.Path); err == nil {
+						it.Size, it.ModTime = st.Size, st.ModTime
+					}
+				}
 				add(it, lp, rr)
 			}
 		}
@@ -644,13 +703,16 @@ func UploadConflicts(c Client, locals []string, remoteDir string) ([]string, err
 	if err != nil {
 		return nil, err
 	}
-	names := map[string]bool{}
+	names := map[string]Entry{}
 	for _, e := range list {
-		names[e.Name] = true
+		names[e.Name] = e
 	}
 	for _, l := range locals {
-		if names[filepath.Base(l)] {
-			out = append(out, filepath.Base(l))
+		b := filepath.Base(l)
+		if _, ok := names[b]; ok {
+			out = append(out, b)
+		} else if _, ok := caseTwin(c, path.Join(remoteDir, b), names); ok {
+			out = append(out, b)
 		}
 	}
 	return out, nil

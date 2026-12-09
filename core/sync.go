@@ -222,6 +222,99 @@ func existingAncestor(p string) string {
 // are the composed and decomposed forms of "à".
 func foldName(rel string) string { return strings.ToLower(norm.NFC.String(rel)) }
 
+// serverNames gives the local tree of a sync up the names the server already
+// uses for the same files and folders: a name that differs only in Unicode
+// form ("perché" decomposed on the Mac, composed on the server) or, on a
+// server that does not tell case apart (IIS; Stat confirms it), only in case.
+// With the Mac's names the file would be uploaded a second time next to the
+// server's copy, and with deletions the server's copy (on such a server, the
+// file just uploaded) deleted.
+func serverNames(c Client, remote string, lt, rt tree) (tree, error) {
+	children := map[string]map[string][]string{} // remote dir → folded name → names
+	exists := map[string]bool{}
+	add := func(rel string) {
+		exists[rel] = true
+		d := parentRel(rel)
+		if children[d] == nil {
+			children[d] = map[string][]string{}
+		}
+		k := foldName(path.Base(rel))
+		children[d][k] = append(children[d][k], path.Base(rel))
+	}
+	for rel := range rt.files {
+		add(rel)
+	}
+	for rel := range rt.dirs {
+		add(rel)
+	}
+	for rel := range rt.links {
+		add(rel)
+	}
+	if len(exists) == 0 {
+		return lt, nil
+	}
+	mapped := map[string]string{"": ""}
+	var name func(rel string) string
+	name = func(rel string) string {
+		if m, ok := mapped[rel]; ok {
+			return m
+		}
+		dir := name(parentRel(rel))
+		base := path.Base(rel)
+		out := path.Join(dir, base)
+		if !exists[out] {
+			var twin string
+			for _, n := range children[dir][foldName(base)] {
+				if norm.NFC.String(n) == norm.NFC.String(base) {
+					twin = n
+					break
+				}
+			}
+			if twin == "" && len(children[dir][foldName(base)]) == 1 {
+				if _, err := c.Stat(path.Join(remote, out)); err == nil {
+					twin = children[dir][foldName(base)][0] // the server ignores case
+				}
+			}
+			if twin != "" {
+				out = path.Join(dir, twin)
+			}
+		}
+		mapped[rel] = out
+		return out
+	}
+	t := newTree()
+	from := map[string]string{}
+	claim := func(local, srv string) error {
+		if other, ok := from[srv]; ok && other != local {
+			return fmt.Errorf("%s e %s in locale sono lo stesso file sul server (%s)", other, local, srv)
+		}
+		from[srv] = local
+		return nil
+	}
+	for rel, e := range lt.files {
+		n := name(rel)
+		if err := claim(rel, n); err != nil {
+			return t, err
+		}
+		t.files[n] = e
+	}
+	for rel := range lt.dirs {
+		n := name(rel)
+		if err := claim(rel, n); err != nil {
+			return t, err
+		}
+		t.dirs[n] = true
+	}
+	for rel := range lt.links {
+		n := name(rel)
+		if err := claim(rel, n); err != nil {
+			return t, err
+		}
+		t.links[n] = true
+	}
+	return t, nil
+}
+
 // PlanSync compares a local folder with a remote folder.
 // direction "up" makes remote like local, "down" makes local like remote.
 // Files are copied when missing or different (size or date); with del, files
@@ -264,10 +357,18 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 	rp := func(rel string) string { return path.Join(remote, rel) }
 
 	if direction == "up" {
+		if lt, err = serverNames(c, remote, lt, rt); err != nil {
+			return nil, err
+		}
 		same := func(rel string) string { return rel }
 		if err := typeClash(lt.files, lt.dirs, rt.files, rt.dirs, same, func(rel string) bool { return under(rel, rt.links) }); err != nil {
 			return nil, err
 		}
+		// deletions go first: on a server that does not tell "Logo.png" from
+		// "logo.png" apart, deleting the old name after uploading the new one
+		// would delete the file just uploaded. Elsewhere the two are
+		// different paths and the order does not matter.
+		var dels []Item
 		exact := ExactTimes(c)
 		if !rexists {
 			items = append(items, Item{Action: "mkdir-remote", Remote: remote, Rel: "."})
@@ -295,16 +396,16 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		if del {
 			for _, rel := range sortedFiles(rt.files) {
 				if _, ok := lt.files[rel]; !ok && !underMissingDir(rel, lt.dirs, rt.dirs) && !under(rel, lt.links) {
-					items = append(items, Item{Action: "delete-remote", Rel: rel, Remote: rp(rel), Reason: "non esiste in locale"})
+					dels = append(dels, Item{Action: "delete-remote", Rel: rel, Remote: rp(rel), Reason: "non esiste in locale"})
 				}
 			}
 			for _, d := range sorted(rt.dirs) {
 				if !lt.dirs[d] && (lt.dirs[parentRel(d)] || parentRel(d) == "") && !under(d, lt.links) {
-					items = append(items, Item{Action: "delete-remote", Rel: d + "/", Remote: rp(d), Reason: "cartella non esiste in locale"})
+					dels = append(dels, Item{Action: "delete-remote", Rel: d + "/", Remote: rp(d), Reason: "cartella non esiste in locale"})
 				}
 			}
 		}
-		return items, nil
+		return append(dels, items...), nil
 	}
 
 	// down. On a case-insensitive Mac volume names are compared as the
@@ -352,9 +453,17 @@ func PlanSync(c Client, local, remote, direction string, del bool, ex []string) 
 		r := rt.files[rel]
 		lrel, ok := lfiles[key(rel)]
 		l := lt.files[lrel]
-		if do, why := needsTransfer(PolicyChanged, r.Size, r.ModTime, ok, l.Size, l.ModTime, true); do {
+		renamed := ok && path.Base(lrel) != path.Base(rel)
+		do, why := needsTransfer(PolicyChanged, r.Size, r.ModTime, ok, l.Size, l.ModTime, true)
+		if !do && renamed {
+			// renamed on the server changing only the case: the content is
+			// the same, but the copy takes the new name, or a sync up would
+			// put the old one back
+			do, why = true, "nome cambiato sul server"
+		}
+		if do {
 			it := Item{Action: "download", Rel: rel, Local: lp(rel), Remote: r.Path, Size: r.Size, Mod: r.ModTime, Reason: why}
-			if ok && path.Base(lrel) != path.Base(rel) {
+			if renamed {
 				it.renameFrom = lp(lrel) // take the server's case
 			}
 			items = append(items, it)

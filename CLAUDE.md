@@ -71,6 +71,11 @@ wails build -clean && go build -o build/bin/ftport ./cmd/ftport
 - `core/history_test.go` ha il `TestMain` del pacchetto: `HOME` e `FTPORT_HOME` temporanei per tutti i test.
 - `core/mem_test.go` ha un `Client` in memoria (`memFS`) per testare trasferimenti, sync e modifica remota senza server; `core/robust_test.go` ha un server FTP finto e i test delle chiavi host.
 - Un sito si identifica con id, `"Cartella/Nome"` o nome univoco (`Store.Find`).
+- **Nomi in salita**: la sync up usa i nomi che il server ha già per gli stessi file (`serverNames`): stessa forma Unicode (NFD sul Mac, NFC sul server) o, se `Stat` conferma che il server non distingue le maiuscole, stesse lettere; le eliminazioni remote vengono prima degli upload. Upload e `UploadConflicts` usano lo stesso controllo (`caseTwin`). In discesa un rename che cambia solo le maiuscole si scarica anche a contenuto uguale ("nome cambiato sul server"); il download di una cartella su un disco che non distingue maiuscole si ferma se due nomi remoti diventerebbero uno.
+- **SFTP**: i permessi di un file sostituito si copiano solo se `chmod` sul file esistente riesce, altrimenti lo sovrascrive direttamente; un `Chtimes` rifiutato rende falso `ExactTimes` della connessione; il modo elencato include setuid/setgid/sticky (`lsMode`). Con auth `key` e file chiave la password del sito (Portachiavi o digitata) è la passphrase della chiave, mai inviata come password di login; senza passphrase o con una sbagliata → `ErrNeedsSecret` con dettaglio, e l'app la chiede. I siti `key`/`agent` leggono comunque il Portachiavi.
+- `Existing` (`Lstat`, che per un nome non elencato chiede a `Stat`) dice cosa sostituisce una scrittura: modifica remota, `ftport write` e ripristino si fermano se non riescono a saperlo, invece di trattarlo come nuovo.
+- **Modifica remota, chiusura**: lo stesso file non si apre due volte con copie locali diverse (`otherOwner`). Chiudere una sessione con un upload in corso la mette in `orphans` finché non finisce: riaprire il file non prende la copia del server e i salvataggi della nuova sessione aspettano quell'upload.
+- Coda: il contesto di un job nasce in `next()` insieme allo stato "running", così un Annulla subito dopo l'avvio non si perde. `LoadSettings` riporta al predefinito una `downloadDir` vuota o relativa.
 
 ## Convenzioni
 

@@ -340,6 +340,11 @@ func friendly(err error) error {
 		return nil
 	}
 	if errors.Is(err, core.ErrNeedsSecret) {
+		// a detail after the sentinel ("la chiave … è protetta da una
+		// passphrase") is shown in the password dialog
+		if d, ok := strings.CutPrefix(err.Error(), core.ErrNeedsSecret.Error()+": "); ok {
+			return errors.New("NEED_PASSWORD: " + d)
+		}
 		return errors.New("NEED_PASSWORD")
 	}
 	m := err.Error()

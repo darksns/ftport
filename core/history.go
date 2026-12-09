@@ -101,13 +101,10 @@ func histRel(remote string) string { return strings.TrimPrefix(path.Clean("/"+re
 
 // keeps reports whether a file with this name and size goes in the history.
 func (s Settings) historyKeeps(name string, size int64) bool {
-	if size > s.historyMax() {
+	if size > s.historyMax() || excluded(name, nil) { // before lowercasing: ".DS_Store"
 		return false
 	}
 	name = strings.ToLower(name)
-	if excluded(name, nil) {
-		return false
-	}
 	for _, p := range s.HistoryExclude {
 		if ok, _ := filepath.Match(strings.ToLower(strings.TrimSpace(p)), name); ok {
 			return false
@@ -1000,9 +997,9 @@ func HistoryRestore(c Client, site *Site, remote, rev string) error {
 	if err := MkdirAll(c, path.Dir(remote)); err != nil {
 		return err
 	}
-	var existing *Entry
-	if e, err := Lstat(c, remote); err == nil { // a symlink is written through
-		existing = &e
+	existing, err := Existing(c, remote)
+	if err != nil {
+		return err
 	}
 	if err := StoreFile(c, remote, bytes.NewReader(data), LoadSettings().AtomicUploads, existing); err != nil {
 		return err
@@ -1020,29 +1017,30 @@ func HistoryRestore(c Client, site *Site, remote, rev string) error {
 // HistorySnapshot writes the content of remote in rev to a read-only file in
 // the cache and returns its path, to open it.
 func HistorySnapshot(siteID, remote, rev string) (string, error) {
-	data, err := HistoryContent(siteID, rev, remote)
+	r, _, err := openHistory(siteID, false)
 	if err != nil {
 		return "", err
 	}
-	if _, err := HistoryDir(siteID); err != nil {
+	c, err := resolveRev(r, rev)
+	if err != nil {
 		return "", err
 	}
-	short := rev
-	if len(short) > 12 {
-		short = short[:12]
+	rel := histRel(remote)
+	h, ok := fileAt(c, rel)
+	if !ok {
+		return "", fmt.Errorf("%s non c'è nella versione %s", remote, c.Hash.String()[:8])
 	}
-	if short == "" || strings.ContainsAny(short, "/\\.") {
-		short = "HEAD"
-	}
-	dir := filepath.Join(os.Getenv("HOME"), "Library", "Caches", "FTPort", "history", siteID, short)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	data, err := readBlob(r, h)
+	if err != nil {
 		return "", err
 	}
-	name := path.Base(path.Clean("/" + remote))
-	if name == "/" || name == "." || name == ".." {
-		name = "file"
+	// one folder per commit (not per rev: "HEAD" moves) and the file at its
+	// remote path inside it: two files with the same name in different
+	// folders are two different copies
+	p := filepath.Join(os.Getenv("HOME"), "Library", "Caches", "FTPort", "history", siteID, c.Hash.String()[:12], filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return "", err
 	}
-	p := filepath.Join(dir, name)
 	os.Chmod(p, 0o600) // an earlier copy is read-only
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		return "", err

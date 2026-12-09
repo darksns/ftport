@@ -69,6 +69,10 @@ func (e *LocalDiffersError) Error() string {
 type Editor struct {
 	mu       sync.Mutex
 	sessions map[string]*EditSession // by editKey of the local path
+	// orphans are closed sessions whose upload is still running, by key:
+	// reopening the file must not take the server's copy, which that upload
+	// is about to replace, nor upload a newer save before it lands
+	orphans  map[string]*EditSession
 	watcher  *fsnotify.Watcher
 	dirs     map[string]int
 	conns    map[string]*editConn // by site id
@@ -96,7 +100,7 @@ func NewEditor() (*Editor, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Editor{sessions: map[string]*EditSession{}, watcher: w, dirs: map[string]int{}, conns: map[string]*editConn{}}
+	e := &Editor{sessions: map[string]*EditSession{}, orphans: map[string]*EditSession{}, watcher: w, dirs: map[string]int{}, conns: map[string]*editConn{}}
 	go e.loop()
 	return e, nil
 }
@@ -302,6 +306,7 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 	if k := e.sessions[key]; k != nil {
 		uploadsBefore, busyBefore = k.Uploads, k.busy
 	}
+	orphanBefore := e.orphans[key] != nil
 	e.mu.Unlock()
 	if err != nil {
 		return EditSession{}, err
@@ -325,7 +330,8 @@ func (e *Editor) Open(siteID, remote, mode string) (EditSession, error) {
 		lh := sha256.Sum256(cur)
 		e.mu.Lock()
 		known := e.sessions[key]
-		stale = known != nil && (busyBefore || known.busy || known.Uploads != uploadsBefore)
+		stale = orphanBefore || e.orphans[key] != nil ||
+			known != nil && (busyBefore || known.busy || known.Uploads != uploadsBefore)
 		synced := known != nil && known.hash == lh // nothing unsaved: safe to refresh
 		e.mu.Unlock()
 		switch {
@@ -464,6 +470,14 @@ func (e *Editor) drop(key string, s *EditSession) {
 func (e *Editor) otherOwner(key, siteID, remote string) error {
 	s := e.sessions[key]
 	if s == nil || s.SiteID == siteID && path.Clean("/"+s.Remote) == path.Clean("/"+remote) {
+		// the same file must not be open twice under two local copies (the
+		// site's local folder was set or changed after it was opened): the
+		// older window would upload over the newer work
+		for k, o := range e.sessions {
+			if k != key && o.SiteID == siteID && path.Clean("/"+o.Remote) == path.Clean("/"+remote) {
+				return fmt.Errorf("%s è già aperto in modifica con la copia locale %s; chiudi quella modifica prima di riaprirlo", remote, o.Local)
+			}
+		}
 		return nil
 	}
 	return fmt.Errorf("la copia locale %s è già aperta in modifica per %s:%s; chiudi quella modifica prima di aprire questo file", s.Local, s.SiteName, s.Remote)
@@ -494,6 +508,9 @@ func (e *Editor) Close(id string) (kept string) {
 				} else {
 					os.Remove(s.Local)
 				}
+			}
+			if s.busy {
+				e.orphans[k] = s // its upload completes, then lets the key go
 			}
 			e.drop(k, s)
 		}
@@ -542,9 +559,9 @@ func (e *Editor) upload(local string) {
 	key := editKey(local)
 	e.mu.Lock()
 	s := e.sessions[key]
-	if s == nil || s.busy {
+	if s == nil || s.busy || e.orphans[key] != nil {
 		if s != nil {
-			s.dirty = true
+			s.dirty = true // after the running upload (or the closed session's)
 		}
 		e.mu.Unlock()
 		return
@@ -552,13 +569,24 @@ func (e *Editor) upload(local string) {
 	s.busy = true
 	e.mu.Unlock()
 	for {
-		e.uploadOnce(key)
+		e.uploadOnce(key, s)
 		e.mu.Lock()
-		s = e.sessions[key]
-		if s == nil || !s.dirty {
-			if s != nil {
-				s.busy = false
+		if e.sessions[key] != s {
+			// closed meanwhile (and maybe reopened: that session is not
+			// this one, and its saves waited for this upload)
+			s.busy = false
+			if e.orphans[key] == s {
+				delete(e.orphans, key)
+				if ns := e.sessions[key]; ns != nil && ns.dirty && !ns.busy {
+					ns.dirty = false
+					go e.upload(ns.Local)
+				}
 			}
+			e.mu.Unlock()
+			return
+		}
+		if !s.dirty {
+			s.busy = false
 			e.mu.Unlock()
 			return
 		}
@@ -567,10 +595,11 @@ func (e *Editor) upload(local string) {
 	}
 }
 
-func (e *Editor) uploadOnce(key string) {
+// uploadOnce uploads the current content of session s. Once s is closed it
+// no longer starts, nor reports, anything.
+func (e *Editor) uploadOnce(key string, s *EditSession) {
 	e.mu.Lock()
-	s := e.sessions[key]
-	if s == nil {
+	if e.sessions[key] != s {
 		e.mu.Unlock()
 		return
 	}
@@ -582,8 +611,7 @@ func (e *Editor) uploadOnce(key string) {
 	}
 	h := sha256.Sum256(data)
 	e.mu.Lock()
-	s = e.sessions[key]
-	if s == nil || s.hash == h {
+	if e.sessions[key] != s || s.hash == h {
 		e.mu.Unlock()
 		return
 	}
@@ -609,10 +637,9 @@ func (e *Editor) uploadOnce(key string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			var n int64
-			var existing *Entry
-			// Lstat: a symlink must be written through, not replaced
-			if e, err := Lstat(c, remote); err == nil {
-				existing = &e
+			existing, err := Existing(c, remote)
+			if err != nil {
+				return err
 			}
 			return StoreFile(c, remote, countingReader{bytes.NewReader(data), counter{ctx: ctx, n: &n}, int64(len(data))}, LoadSettings().AtomicUploads, existing)
 		})
@@ -622,10 +649,6 @@ func (e *Editor) uploadOnce(key string) {
 		RecordFile(site, HistEdit, remote, data)
 	}
 	e.mu.Lock()
-	if s = e.sessions[key]; s == nil {
-		e.mu.Unlock()
-		return
-	}
 	if err != nil {
 		s.State, s.Error = "error", err.Error()
 	} else {
@@ -635,6 +658,9 @@ func (e *Editor) uploadOnce(key string) {
 		s.LastUpload = time.Now()
 	}
 	snap = *s
+	open := e.sessions[key] == s
 	e.mu.Unlock()
-	e.emit(snap)
+	if open {
+		e.emit(snap)
+	}
 }

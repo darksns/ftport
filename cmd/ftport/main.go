@@ -489,9 +489,9 @@ func main() {
 		s, c := connect(a.pos[0])
 		defer c.Close()
 		p := core.ResolvePath(c, s, a.pos[1])
-		var existing *core.Entry
-		if e, err := core.Lstat(c, p); err == nil { // a symlink is written through, not replaced
-			existing = &e
+		existing, err := core.Existing(c, p)
+		if err != nil {
+			fail(err)
 		}
 		hist := core.NewHistoryBatch(s, core.HistWrite, "")
 		var in io.Reader = os.Stdin
@@ -635,7 +635,11 @@ func main() {
 		s, c := connect(a.pos[0])
 		defer c.Close()
 		p := core.ResolvePath(c, s, a.pos[1])
-		if root := core.ResolvePath(c, s, ""); holdsRoot(p, root) {
+		// compared as absolute paths: with a relative remotePath
+		// ("public_html") ".." resolves to "." (the home folder), which
+		// holds the root but does not look like a parent of it
+		abs := func(p string) string { return path.Join("/", c.Home(), p) }
+		if root := core.ResolvePath(c, s, ""); holdsRoot(abs(p), abs(root)) {
 			fail(fmt.Errorf("refusing to delete %s: it is the site root or contains it (%s)", p, root))
 		}
 		e, err := core.Lstat(c, p)
@@ -713,10 +717,20 @@ func sites(a args) {
 			fail(fmt.Errorf("--name and --host are required"))
 		}
 		if p := a.flags["port"]; p != "" {
-			s.Port, _ = strconv.Atoi(p)
+			if err := setField(&s, "port", p); err != nil {
+				fail(err)
+			}
 		}
 		if s.KeyFile != "" && s.Auth == "" {
 			s.Auth = core.AuthKey
+		}
+		if s.Auth != "" {
+			if err := setField(&s, "auth", string(s.Auth)); err != nil {
+				fail(err)
+			}
+		}
+		if s.Auth == core.AuthAsk && a.has("password-stdin") {
+			fail(fmt.Errorf("auth=ask asks for the password every time and stores none: drop --password-stdin"))
 		}
 		var saved core.Site
 		err := core.Update(func(st *core.Store) error {
@@ -731,7 +745,9 @@ func sites(a args) {
 				fail(err)
 			}
 		}
-		out(map[string]interface{}{"site": view(saved, true)})
+		v := view(saved, true)
+		v.Notes = "" // imported notes often contain credentials: `sites show --with-notes`
+		out(map[string]interface{}{"site": v})
 	case "set":
 		only(a)
 		need(a, 3, "sites set <site> key=value...")
@@ -767,7 +783,9 @@ func sites(a args) {
 		if saved.Auth == core.AuthAsk {
 			core.DeletePassword(saved.ID) // "ask every time": nothing stays saved
 		}
-		out(map[string]interface{}{"site": view(saved, true)})
+		v := view(saved, true)
+		v.Notes = "" // imported notes often contain credentials: `sites show --with-notes`
+		out(map[string]interface{}{"site": v})
 	case "set-password":
 		only(a)
 		need(a, 2, "sites set-password <site>")

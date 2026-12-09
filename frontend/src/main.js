@@ -64,7 +64,15 @@ function toast(msg, err = false) {
 }
 const rawErr = (e) => String(e?.message ?? e ?? '').replace(/^Error:\s*/, '');
 const needsPassword = (e) => rawErr(e).startsWith('NEED_PASSWORD');
-const errMsg = (e) => rawErr(e).replace(/^NEED_PASSWORD:?\s*/, '') || 'Errore sconosciuto';
+// the codes the server side uses to ask for a password or a confirmation are
+// handled where the site connects (openSite); anywhere else they read as text
+const errMsg = (e) => {
+  const r = rawErr(e);
+  if (r === 'NEED_PASSWORD') return 'Password richiesta: collegati al sito per inserirla';
+  if (r.includes('CERT_UNTRUSTED:')) return 'Certificato del server da verificare: collegati al sito per confermarlo';
+  if (r.includes('HOSTKEY_UNTRUSTED:')) return 'Chiave del server da verificare: collegati al sito per confermarla';
+  return r.replace(/^NEED_PASSWORD:?\s*/, '') || 'Errore sconosciuto';
+};
 
 // ---------------------------------------------------------------- layout
 document.querySelector('#app').innerHTML = `
@@ -318,17 +326,23 @@ async function openSite(id, password = '', remember = false, force = false) {
   }
   t.site = site;
   activate(t);
-  if (!force && !password && S.connected.has(id) && !t.error) return;
+  if (!force && !password && S.connected.has(id) && !t.error && t.root) return;
   t.entries = []; t.sel = new Set(); t.loading = true; t.error = '';
   if (S.cur === t) { renderToolbar(); renderFiles(); }
   try {
-    t.root = await Go.Connect(id, password, remember);
+    const root = await Go.Connect(id, password, remember);
+    if (!S.tabs.includes(t)) { // closed while connecting
+      if (!tabFor(id)) Go.Disconnect(id);
+      return;
+    }
+    t.root = root;
     S.connected.add(id);
     await navigateTab(t, S.history[id] || t.root, true);
     if (password && remember) loadStore();
     if (!site.localPath && !site.backupAsked) backupDialog(site);
   } catch (e) {
     t.loading = false;
+    if (!S.tabs.includes(t)) return; // closed while connecting
     const raw = rawErr(e);
     const ci = raw.indexOf('CERT_UNTRUSTED:');
     let info = null;
@@ -386,13 +400,18 @@ async function disconnect(id) {
 async function navigateTab(t, path, fallback = false) {
   if (!t.site) return;
   const id = t.site.id;
+  // only the last listing asked for counts: an older one (a refresh after a
+  // transfer) answering late must not take the tab back to its folder
+  const seq = (t.navSeq = (t.navSeq || 0) + 1);
   t.loading = true;
   if (S.cur === t) renderFiles();
   try {
     const list = await Go.List(id, path);
+    if (seq !== t.navSeq) return;
     t.cwd = path; t.entries = list; t.sel = new Set(); t.anchor = null; t.error = '';
     S.history[id] = path; localStorage.setItem('lastPaths', JSON.stringify(S.history));
   } catch (e) {
+    if (seq !== t.navSeq) return;
     if (fallback && path !== t.root) return navigateTab(t, t.root);
     toast(errMsg(e), true);
   }
@@ -961,14 +980,38 @@ EventsOn('historyError', (m) => {
   toast(`Storico non aggiornato: ${m}`, true);
 });
 
+let refreshTimer = 0;
+// refreshCurrent lists the current folder again after a transfer, at most
+// every 500 ms; the last request in a burst is delayed, not dropped
+function refreshCurrent(t) {
+  const wait = 500 - (Date.now() - lastRefresh);
+  clearTimeout(refreshTimer);
+  const go = () => { lastRefresh = Date.now(); if (S.tabs.includes(t)) navigateTab(t, t.cwd); };
+  if (wait <= 0) go(); else refreshTimer = setTimeout(go, wait);
+}
+
+// progressRow updates a running job's row in place: rebuilding the panel at
+// every tick would swallow clicks on its buttons (Annulla)
+function progressRow(j) {
+  const row = S.tab === 'queue' && $(`#panel .job[data-j="${j.id}"]`);
+  if (!row) return false;
+  const pct = j.total ? Math.round((j.bytes / j.total) * 100) : 0;
+  row.querySelector('.bar i').style.width = pct + '%';
+  row.querySelector('.st').textContent = `${pct}% · ${fmtSize(j.bytes)} / ${fmtSize(j.total)}`;
+  const n = row.querySelector('.what .muted');
+  if (n) n.textContent = `· ${j.files}/${j.totalFiles} file`;
+  return true;
+}
+
 EventsOn('job', (j) => {
   const prev = S.jobs.get(j.id);
   S.jobs.set(j.id, j);
-  renderBottom();
+  const progress = prev?.status === 'running' && j.status === 'running' && (j.totalFiles > 1) === (prev.totalFiles > 1);
+  if (!progress || !progressRow(j)) renderBottom();
   if (j.status === 'done' && prev?.status !== 'done' && (j.direction === 'upload' || j.direction === 'sync-up')) {
     for (const t of S.tabs) {
       if (t.site?.id !== j.siteId) continue;
-      if (t === S.cur && Date.now() - lastRefresh > 500) { lastRefresh = Date.now(); navigateTab(t, t.cwd); } else t.stale = true;
+      if (t === S.cur) refreshCurrent(t); else t.stale = true;
     }
   }
   if (j.status === 'failed' && prev?.status !== 'failed') toast(`Trasferimento fallito: ${j.error}`, true);
@@ -1026,7 +1069,8 @@ function dialog(title, bodyHtml, buttons, onMount) {
   o.querySelector('.foot').onclick = (e) => { const i = e.target.closest('[data-i]')?.dataset.i; if (i != null) run(buttons[i]); };
   o.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') close();
-    if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA') { e.preventDefault(); run(buttons.find((b) => b.cls?.includes('primary')) || buttons[0]); }
+    // a focused button (Annulla, reached with Tab) answers Enter itself
+    if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') { e.preventDefault(); run(buttons.find((b) => b.cls?.includes('primary')) || buttons[0]); }
   });
   o.addEventListener('mousedown', (e) => { if (e.target === o) close(); });
   onMount?.(o);

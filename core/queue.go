@@ -43,6 +43,7 @@ type Job struct {
 	Finished   time.Time `json:"finished,omitempty"`
 
 	cancel context.CancelFunc
+	ctx    context.Context
 }
 
 // Queue runs transfers with a fixed number of workers. Each worker keeps one
@@ -185,7 +186,10 @@ func (q *Queue) next() *Job {
 	defer q.mu.Unlock()
 	for _, j := range q.jobs {
 		if j.Status == JobQueued {
+			// the context is made here, with the status: a Cancel between
+			// next and run must find something to cancel
 			j.Status = JobRunning
+			j.ctx, j.cancel = context.WithCancel(context.Background())
 			return j
 		}
 	}
@@ -219,9 +223,8 @@ func (q *Queue) worker() {
 }
 
 func (q *Queue) run(j *Job, conns map[string]Client) {
-	ctx, cancel := context.WithCancel(context.Background())
 	q.mu.Lock()
-	j.cancel = cancel
+	ctx, cancel := j.ctx, j.cancel
 	snap := *j
 	q.mu.Unlock()
 	q.emit(snap)
@@ -296,7 +299,7 @@ func (q *Queue) run(j *Job, conns map[string]Client) {
 	cancel()
 
 	q.mu.Lock()
-	j.cancel = nil
+	j.cancel, j.ctx = nil, nil
 	j.Finished = time.Now()
 	j.Current = ""
 	switch {

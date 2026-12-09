@@ -275,3 +275,31 @@ func TestUnifiedDiff(t *testing.T) {
 		t.Fatalf("add %d del %d\n%s", add, del, sb.String())
 	}
 }
+
+// .DS_Store stays out of the history like the other files a transfer skips,
+// and two files with the same name in different folders get separate
+// read-only copies.
+func TestHistoryExcludesAndSnapshots(t *testing.T) {
+	_, site, _ := histSetup(t)
+	if LoadSettings().historyKeeps(".DS_Store", 10) {
+		t.Fatal(".DS_Store must not be recorded")
+	}
+	RecordFile(site, HistUpload, "/www/a/index.php", []byte("a"))
+	RecordFile(site, HistUpload, "/www/b/index.php", []byte("b"))
+	pa, err := HistorySnapshot(site.ID, "/www/a/index.php", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := HistorySnapshot(site.ID, "/www/b/index.php", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	da, _ := os.ReadFile(pa)
+	db, _ := os.ReadFile(pb)
+	if pa == pb || string(da) != "a" || string(db) != "b" {
+		t.Fatalf("snapshots %s=%q %s=%q", pa, da, pb, db)
+	}
+	if _, err := HistorySnapshot(site.ID, "/www/../../etc/passwd", ""); err == nil {
+		t.Fatal("a path outside the history must fail")
+	}
+}
