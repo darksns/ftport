@@ -95,3 +95,7 @@ Most tests run against an in-memory client and a fake FTP server, so they need n
 | `cmd/ftport/` | The CLI |
 | `frontend/` | Vite + vanilla JS UI (`frontend/wailsjs/` is generated) |
 | `third_party/jlaffaye-ftp/` | Vendored [jlaffaye/ftp](https://github.com/jlaffaye/ftp) v0.2.4 with one patch for ProFTPD symlinks in MLSD listings (see its README) |
+
+## License
+
+[MIT](LICENSE). The vendored `third_party/jlaffaye-ftp` keeps its own ISC license.
