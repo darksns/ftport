@@ -34,8 +34,8 @@
   --black: #050506;
   --font: "Avenir Next", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
-  --folder: #6d5bd0;
-  --folder-fill: rgba(183, 164, 246, 0.28);
+  --folder: #3a4410;
+  --folder-fill: var(--lime);
   --ic: #6f7076;
   color-scheme: light;
 }
@@ -49,8 +49,8 @@
   --text-2: #b8b9bf;
   --muted: #75767d;
   --ic: #a6a7ad;
-  --folder: var(--lilac);
-  --folder-fill: rgba(183, 164, 246, 0.2);
+  --folder: var(--lime);
+  --folder-fill: rgba(216, 243, 106, 0.18);
   color: var(--text);
 }
 
